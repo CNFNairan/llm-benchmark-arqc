@@ -9,13 +9,20 @@ echo "============================================================"
 echo ""
 
 if ! command -v python3 >/dev/null 2>&1; then
-  echo "[ERRO] python3 não encontrado. Instale com: sudo apt update && sudo apt install -y python3 python3-venv python3-pip"
+  echo "[ERRO] python3 não encontrado. Instale com:"
+  echo "       sudo apt update && sudo apt install -y python3 python3-venv python3-pip"
   exit 1
 fi
 
-if [ ! -d ".venv" ]; then
+if [ ! -x ".venv/bin/pip" ]; then
   echo "[1/3] Criando ambiente virtual (.venv)..."
-  python3 -m venv .venv
+  rm -rf .venv
+  if ! python3 -m venv .venv; then
+    rm -rf .venv
+    echo "[ERRO] Falha ao criar .venv. No Ubuntu, rode:"
+    echo "       sudo apt update && sudo apt install -y python3-venv"
+    exit 1
+  fi
 fi
 
 echo "[2/3] Verificando e instalando dependências..."
