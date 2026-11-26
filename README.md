@@ -8,7 +8,7 @@ Coleta métricas de inferência em streaming (**TTFT**, **Tempo de Decode**, **T
 
 ## Como Rodar em 3 Passos
 
-### Windows (Bionic na porta `1235` + LibreHardwareMonitor na porta `8085`)
+### Windows (Bionic na porta `1235` + LibreHardwareMonitor (https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases/download/v0.9.6/LibreHardwareMonitor.NET.10.zip) na porta `8085`)
 
 1. **Ligue a telemetria de GPU (LibreHardwareMonitor):**
    - Abra o **LibreHardwareMonitor** como Administrador (para ler sensores de GPU AMD/Intel/NVIDIA e temperatura de CPU).
