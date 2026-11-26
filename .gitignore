@@ -1,0 +1,26 @@
+# Ambientes virtuais Python
+.venv/
+venv/
+env/
+
+# Cache Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Variáveis de ambiente e logs
+.env
+.env.*
+*.log
+logs/
+
+# Arquivos gerados por testes / exportações locais
+*.csv
+*.json
+
+# Editores / SO
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
