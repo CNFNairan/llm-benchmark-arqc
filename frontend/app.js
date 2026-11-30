@@ -1,19 +1,24 @@
 /* ==========================================================================
    LLM Benchmark Studio (ARQC) — Frontend JS Puro (100% Offline)
-   WebSocket telemetria 300ms + Gráfico Canvas nativo + Controle de Bateria
+   WebSocket telemetria 300ms + Gráfico Canvas nativo + Seletor Dinâmico
    ========================================================================== */
 
 (() => {
   "use strict";
 
   const MAX_HISTORY = 200; // ~60 segundos a 300ms
+  const LS_MEMBER_KEY = "llm_bench_member_name";
+  const LS_MODEL_KEY = "llm_bench_selected_model";
 
   const state = {
     defaults: null,
     ws: null,
     isRunning: false,
     apiConnected: false,
-    detectedModel: null,
+    apiUrl: "http://localhost:1235/v1",
+    availableModels: [],
+    selectedModel: null,
+    waitingFirstToken: false,
     latestTelemetry: null,
     runs: [],
     warmAverage: null,
@@ -37,6 +42,15 @@
     alertBanner: document.getElementById("alert-banner"),
     alertText: document.getElementById("alert-banner-text"),
     btnCloseAlert: document.getElementById("btn-close-alert"),
+
+    memberFieldWrap: document.getElementById("member-field-wrap"),
+    memberHint: document.getElementById("member-hint"),
+    inputMember: document.getElementById("input-member"),
+
+    selectModel: document.getElementById("select-model"),
+    modelCountHint: document.getElementById("model-count-hint"),
+    btnRefreshModels: document.getElementById("btn-refresh-models"),
+    iconRefreshModels: document.getElementById("icon-refresh-models"),
 
     kpiTps: document.getElementById("kpi-tps"),
     kpiTokenSource: document.getElementById("kpi-token-source"),
@@ -64,7 +78,6 @@
     inputLhmUrl: document.getElementById("input-lhm-url"),
     btnApplyLhm: document.getElementById("btn-apply-lhm"),
 
-    inputMember: document.getElementById("input-member"),
     inputQuant: document.getElementById("input-quant"),
     inputCtx: document.getElementById("input-ctx"),
 
@@ -131,10 +144,42 @@
     el.btnStartBattery.disabled = running;
     el.btnStartQuick.disabled = running;
     el.btnAbort.disabled = !running;
+    el.selectModel.disabled = running || !state.availableModels.length;
+    el.btnRefreshModels.disabled = running;
     el.streamPhaseBadge.classList.toggle("running", running);
     if (!running) {
+      state.waitingFirstToken = false;
       el.streamPhaseBadge.textContent = "Concluído / Ocioso";
     }
+  }
+
+  // ---------- Persistência do Nome do Integrante ----------
+  function updateMemberHighlight() {
+    const val = el.inputMember.value.trim();
+    const isEmpty = val.length === 0;
+    el.memberFieldWrap.classList.toggle("member-empty", isEmpty);
+    el.memberHint.classList.toggle("filled", !isEmpty);
+  }
+
+  function initMemberPersistence() {
+    try {
+      const saved = localStorage.getItem(LS_MEMBER_KEY);
+      if (saved) {
+        el.inputMember.value = saved;
+      }
+    } catch (_e) {
+      // ignora erro de storage
+    }
+    updateMemberHighlight();
+
+    el.inputMember.addEventListener("input", () => {
+      updateMemberHighlight();
+      try {
+        localStorage.setItem(LS_MEMBER_KEY, el.inputMember.value.trim());
+      } catch (_e) {
+        // ignora
+      }
+    });
   }
 
   // ---------- Carregamento de Padrões ----------
@@ -154,7 +199,7 @@
       el.inputPause.value = data.pause_seconds;
       el.valOsDetail.textContent = data.os_detail || "Local";
       updatePortChips();
-    } catch (err) {
+    } catch (_err) {
       showAlert("Falha ao carregar configurações padrão do servidor local.", true);
     }
   }
@@ -171,25 +216,130 @@
     showToast("Prompt e parâmetros restaurados para o padrão oficial.");
   }
 
-  // ---------- Verificação da API Local (Bionic / LM Studio) ----------
-  async function checkApiStatus(apiUrl) {
+  // ---------- Seletor Dinâmico de Modelos (GET /api/models) ----------
+  function setRefreshLoading(loading) {
+    el.iconRefreshModels.classList.toggle("spinning", loading);
+    el.btnRefreshModels.disabled = loading || state.isRunning;
+  }
+
+  function updateApiBadge() {
+    if (state.apiConnected && state.selectedModel) {
+      el.dotApi.className = "dot dot-ok";
+      const portMatch = (state.apiUrl || "").match(/:(\d+)/);
+      const portLabel = portMatch ? `:${portMatch[1]}` : "";
+      el.valApiStatus.textContent = `${portLabel} · ${state.selectedModel}`;
+      el.valApiStatus.title = `${state.apiUrl} — Modelo selecionado: ${state.selectedModel}`;
+    } else if (state.apiConnected && !state.selectedModel) {
+      el.dotApi.className = "dot dot-warn";
+      el.valApiStatus.textContent = "Conectado (Sem modelo)";
+    } else {
+      el.dotApi.className = "dot dot-danger";
+      el.valApiStatus.textContent = "Desconectado";
+    }
+  }
+
+  function populateModelDropdown(data) {
+    const modelsInfo =
+      Array.isArray(data.models_info) && data.models_info.length
+        ? data.models_info
+        : (data.models || []).map((id) => ({ id, loaded: null, state_label: "" }));
+
+    state.availableModels = modelsInfo;
+    el.selectModel.innerHTML = "";
+
+    if (!data.connected) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "Servidor local desconectado";
+      el.selectModel.appendChild(opt);
+      el.selectModel.disabled = true;
+      state.selectedModel = null;
+      el.modelCountHint.textContent = "Offline";
+      updateApiBadge();
+      return;
+    }
+
+    if (!modelsInfo.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "Nenhum modelo encontrado na máquina";
+      el.selectModel.appendChild(opt);
+      el.selectModel.disabled = true;
+      state.selectedModel = null;
+      el.modelCountHint.textContent = "0 modelos";
+      updateApiBadge();
+      return;
+    }
+
+    for (const m of modelsInfo) {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = m.state_label ? `${m.id}  (${m.state_label})` : m.id;
+      el.selectModel.appendChild(opt);
+    }
+
+    // Restaura último modelo salvo no localStorage se ainda existir na lista
+    let savedModel = null;
+    try {
+      savedModel = localStorage.getItem(LS_MODEL_KEY);
+    } catch (_e) {
+      // ignora
+    }
+
+    const ids = modelsInfo.map((m) => m.id);
+    if (savedModel && ids.includes(savedModel)) {
+      state.selectedModel = savedModel;
+    } else if (state.selectedModel && ids.includes(state.selectedModel)) {
+      // mantém seleção atual
+    } else {
+      state.selectedModel = data.model_id || ids[0];
+    }
+
+    el.selectModel.value = state.selectedModel;
+    el.selectModel.disabled = state.isRunning;
+
+    const total = modelsInfo.length;
+    el.modelCountHint.textContent = total === 1 ? "1 modelo disponível" : `${total} modelos disponíveis`;
+
+    try {
+      if (state.selectedModel) {
+        localStorage.setItem(LS_MODEL_KEY, state.selectedModel);
+      }
+    } catch (_e) {
+      // ignora
+    }
+
+    updateApiBadge();
+  }
+
+  async function fetchModels(apiUrl, showSuccessToast = false) {
     const target = (apiUrl || el.inputApiUrl.value).trim();
     el.valApiStatus.textContent = "Verificando...";
     el.dotApi.className = "dot dot-warn";
+    setRefreshLoading(true);
 
     try {
-      const resp = await fetch(`/api/llm/status?api_url=${encodeURIComponent(target)}`);
+      const resp = await fetch(`/api/models?api_url=${encodeURIComponent(target)}`);
       const data = await resp.json();
       applyApiStatus(data);
-    } catch (err) {
+      if (showSuccessToast && data.connected) {
+        showToast(`${(data.models || []).length} modelo(s) atualizado(s).`);
+      }
+    } catch (_err) {
+      state.apiConnected = false;
+      state.selectedModel = null;
       el.dotApi.className = "dot dot-danger";
       el.valApiStatus.textContent = "Backend indisponível";
+      el.modelCountHint.textContent = "Erro";
+    } finally {
+      setRefreshLoading(false);
     }
   }
 
   async function autoDetectApi() {
     el.valApiStatus.textContent = "Auto-detectando...";
     el.dotApi.className = "dot dot-warn";
+    setRefreshLoading(true);
     try {
       const resp = await fetch("/api/llm/autodetect");
       const data = await resp.json();
@@ -198,33 +348,27 @@
         updatePortChips();
       }
       applyApiStatus(data);
-    } catch (err) {
+    } catch (_err) {
       el.dotApi.className = "dot dot-danger";
       el.valApiStatus.textContent = "Erro na detecção";
+    } finally {
+      setRefreshLoading(false);
     }
   }
 
   function applyApiStatus(data) {
-    state.apiConnected = Boolean(data.connected && data.model_id);
-    state.detectedModel = data.model_id || null;
+    state.apiConnected = Boolean(data.connected);
+    state.apiUrl = data.api_url || el.inputApiUrl.value.trim();
+    populateModelDropdown(data);
 
-    if (data.connected && data.model_id) {
-      el.dotApi.className = "dot dot-ok";
-      const portMatch = (data.api_url || "").match(/:(\d+)/);
-      const portLabel = portMatch ? `:${portMatch[1]}` : "";
-      el.valApiStatus.textContent = `${portLabel} · ${data.model_id}`;
-      el.valApiStatus.title = `${data.api_url} — Modelo: ${data.model_id}`;
+    if (data.connected && state.selectedModel) {
       hideAlert();
-    } else if (data.connected && !data.model_id) {
-      el.dotApi.className = "dot dot-warn";
-      el.valApiStatus.textContent = "Conectado (Sem modelo)";
+    } else if (data.connected && !state.selectedModel) {
       showAlert(
-        data.error || "Servidor local conectado, mas nenhum modelo está carregado no Bionic / LM Studio.",
+        data.error || "Servidor local conectado, mas nenhum modelo de chat foi encontrado no Bionic / LM Studio.",
         false
       );
     } else {
-      el.dotApi.className = "dot dot-danger";
-      el.valApiStatus.textContent = "Desconectado";
       showAlert(
         data.error || "API local desligada. Inicie o servidor no Bionic (porta 1235) ou LM Studio (porta 1234).",
         true
@@ -242,15 +386,9 @@
   function updateTelemetryUI(sample) {
     state.latestTelemetry = sample;
 
-    // Badges superiores
     el.valOsDetail.textContent = sample.os_detail || sample.os_name || "Local";
     el.valTelemetrySource.textContent = sample.telemetry_source || "CPU+RAM";
-
-    if (sample.gpu_available) {
-      el.dotTelemetry.className = "dot dot-ok";
-    } else {
-      el.dotTelemetry.className = "dot dot-warn";
-    }
+    el.dotTelemetry.className = sample.gpu_available ? "dot dot-ok" : "dot dot-warn";
 
     // GPU
     el.kpiGpuName.textContent = sample.gpu_name || "GPU não detectada";
@@ -299,7 +437,6 @@
         ? `${fmtNum(sample.cpu_temp_c, 0)} °C`
         : "-- °C";
 
-    // Atualiza histórico e desenha Canvas
     pushHistory(state.history.gpu, sample.gpu_percent);
     pushHistory(state.history.vram, sample.vram_percent);
     pushHistory(state.history.cpu, sample.cpu_percent);
@@ -325,21 +462,21 @@
     const ctx = canvas.getContext("2d");
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    const padLeft = 36;
-    const padRight = 10;
-    const padTop = 12;
+    const padLeft = 38;
+    const padRight = 12;
+    const padTop = 14;
     const padBottom = 18;
     const plotW = w - padLeft - padRight;
     const plotH = h - padTop - padBottom;
 
-    // Fundo
-    ctx.fillStyle = "#060c17";
+    // Fundo limpo combinando com a superfície inset
+    ctx.fillStyle = "#0E131C";
     ctx.fillRect(0, 0, w, h);
 
-    // Linhas de grade horizontais (0%, 25%, 50%, 75%, 100%)
-    ctx.strokeStyle = "rgba(36, 64, 102, 0.45)";
+    // Grade horizontal ultra-discreta neutra
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.06)";
     ctx.lineWidth = 1;
-    ctx.fillStyle = "#647b99";
+    ctx.fillStyle = "#64748B";
     ctx.font = '10px "Cascadia Code", Consolas, monospace';
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
@@ -350,14 +487,14 @@
       ctx.moveTo(padLeft, y);
       ctx.lineTo(w - padRight, y);
       ctx.stroke();
-      ctx.fillText(`${pct}%`, padLeft - 6, y);
+      ctx.fillText(`${pct}%`, padLeft - 8, y);
     }
 
-    // Função de desenho de série
     function plotSeries(values, color, lineWidth = 2) {
       if (!values.length) return;
       ctx.strokeStyle = color;
       ctx.lineWidth = lineWidth;
+      ctx.lineJoin = "round";
       ctx.beginPath();
       let started = false;
       const offset = MAX_HISTORY - values.length;
@@ -381,10 +518,10 @@
       ctx.stroke();
     }
 
-    plotSeries(state.history.ram, "#f59e0b", 1.6);
-    plotSeries(state.history.cpu, "#10b981", 1.8);
-    plotSeries(state.history.vram, "#a855f7", 2.0);
-    plotSeries(state.history.gpu, "#00d4ff", 2.2);
+    plotSeries(state.history.ram, "#F59E0B", 1.6);
+    plotSeries(state.history.cpu, "#10B981", 1.8);
+    plotSeries(state.history.vram, "#A855F7", 2.0);
+    plotSeries(state.history.gpu, "#38BDF8", 2.1);
   }
 
   // ---------- WebSocket com Reconexão Automática ----------
@@ -423,7 +560,7 @@
         state.lastReportSummary = null;
         renderResultsTable();
         updateExportButtons();
-        el.streamOutput.textContent = "";
+        el.streamOutput.textContent = "Aguardando modelo carregar e iniciar geração...";
         el.progressFill.style.width = "4%";
         el.streamPhaseBadge.textContent = "Iniciando";
         updateSpilloverCard(false, "Analisando bateria...");
@@ -433,7 +570,10 @@
         el.progressLabel.textContent = msg.message || "Executando...";
         el.streamPhaseBadge.textContent = msg.phase ? msg.phase.toUpperCase() : "Em execução";
         if (msg.clear_stream) {
-          el.streamOutput.textContent = "";
+          state.waitingFirstToken = Boolean(msg.waiting_first_token);
+          el.streamOutput.textContent = state.waitingFirstToken
+            ? "Aguardando modelo carregar e iniciar geração..."
+            : "";
           el.streamLiveStats.textContent = "0 chunks · 0,0s";
         }
         if (typeof msg.step === "number" && typeof msg.total_steps === "number" && msg.total_steps > 0) {
@@ -444,6 +584,13 @@
       }
 
       case "token_chunk":
+        if (state.waitingFirstToken) {
+          state.waitingFirstToken = false;
+          el.streamOutput.textContent = "";
+          if (msg.label) {
+            el.progressLabel.textContent = `Gerando resposta — ${msg.label}...`;
+          }
+        }
         el.streamOutput.textContent += msg.text || "";
         el.streamOutput.scrollTop = el.streamOutput.scrollHeight;
         el.streamLiveStats.textContent = `${msg.chunks} chunks · ${fmtNum(msg.elapsed_s, 1)}s`;
@@ -479,8 +626,8 @@
           }
           const meta = msg.report.metadata || {};
           el.resultsSummaryMeta.textContent =
-            `Modelo: ${meta.model_id || "—"} | Quant: ${meta.quantization || "—"} | ` +
-            `GPU: ${meta.gpu_name || "—"} | SO: ${meta.os_detail || "—"}`;
+            `Integrante: ${meta.member_name || "Sem nome"} · Modelo: ${meta.model_id || "—"} · ` +
+            `Quant: ${meta.quantization || "—"} · GPU: ${meta.gpu_name || "—"}`;
           renderResultsTable();
           updateExportButtons();
         }
@@ -579,10 +726,12 @@
 
   // ---------- Ações de Execução ----------
   function buildConfig(mode) {
+    const chosenModel = el.selectModel.value || state.selectedModel || null;
     return {
       api_url: el.inputApiUrl.value.trim(),
       lhm_url: el.inputLhmUrl.value.trim(),
-      model_id: state.detectedModel,
+      model: chosenModel,
+      model_id: chosenModel,
       mode,
       prompt: el.inputPrompt.value,
       system_prompt: el.inputSystemPrompt.value,
@@ -604,6 +753,10 @@
       showAlert("O prompt oficial não pode estar vazio.", true);
       return;
     }
+    if (!payload.model) {
+      showAlert("Selecione um modelo instalado antes de iniciar o teste.", true);
+      return;
+    }
 
     try {
       const resp = await fetch("/api/benchmark/start", {
@@ -617,7 +770,7 @@
         return;
       }
       setRunningUI(true);
-    } catch (err) {
+    } catch (_err) {
       showAlert("Erro de comunicação com o backend local (localhost:8000).", true);
     }
   }
@@ -802,17 +955,31 @@
   // ---------- Event Listeners ----------
   el.btnCloseAlert.addEventListener("click", hideAlert);
   el.btnRestoreDefaults.addEventListener("click", restoreDefaults);
-  el.btnCheckApi.addEventListener("click", () => checkApiStatus());
+
+  el.selectModel.addEventListener("change", () => {
+    state.selectedModel = el.selectModel.value || null;
+    try {
+      if (state.selectedModel) {
+        localStorage.setItem(LS_MODEL_KEY, state.selectedModel);
+      }
+    } catch (_e) {
+      // ignora
+    }
+    updateApiBadge();
+  });
+
+  el.btnRefreshModels.addEventListener("click", () => fetchModels(undefined, true));
+  el.btnCheckApi.addEventListener("click", () => fetchModels(undefined, true));
   el.btnAutodetect.addEventListener("click", autoDetectApi);
   el.btnPort1235.addEventListener("click", () => {
     el.inputApiUrl.value = "http://localhost:1235/v1";
     updatePortChips();
-    checkApiStatus("http://localhost:1235/v1");
+    fetchModels("http://localhost:1235/v1");
   });
   el.btnPort1234.addEventListener("click", () => {
     el.inputApiUrl.value = "http://localhost:1234/v1";
     updatePortChips();
-    checkApiStatus("http://localhost:1234/v1");
+    fetchModels("http://localhost:1234/v1");
   });
   el.inputApiUrl.addEventListener("input", updatePortChips);
   el.btnApplyLhm.addEventListener("click", applyLhmUrl);
@@ -829,6 +996,7 @@
 
   // ---------- Inicialização ----------
   async function init() {
+    initMemberPersistence();
     await loadDefaults();
     connectWebSocket();
     await autoDetectApi();

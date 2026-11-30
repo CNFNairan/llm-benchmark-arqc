@@ -9,62 +9,113 @@
 <body>
   <!-- Barra Superior de Status -->
   <header class="topbar">
-    <div class="topbar-brand">
-      <div class="brand-logo" aria-hidden="true">
-        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="M12 2L2 7l10 5 10-5-10-5z" />
-          <path d="M2 17l10 5 10-5" />
-          <path d="M2 12l10 5 10-5" />
-        </svg>
-      </div>
-      <div>
-        <h1>LLM Benchmark Studio</h1>
-        <p class="subtitle">Padronização de Inferência Local &amp; Telemetria de Hardware (ARQC)</p>
-      </div>
-    </div>
-
-    <div class="status-badges">
-      <div class="status-pill" id="badge-api" title="Status da API local (Bionic / LM Studio)">
-        <span class="dot dot-warn" id="dot-api"></span>
-        <div class="pill-text">
-          <span class="pill-label">API Local</span>
-          <strong class="pill-value" id="val-api-status">Verificando...</strong>
+    <div class="topbar-inner">
+      <div class="topbar-brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 2L2 7l10 5 10-5-10-5z" />
+            <path d="M2 17l10 5 10-5" />
+            <path d="M2 12l10 5 10-5" />
+          </svg>
+        </div>
+        <div>
+          <h1>LLM Benchmark Studio</h1>
+          <p class="subtitle">Inferência Local &amp; Telemetria de Hardware (ARQC)</p>
         </div>
       </div>
 
-      <div class="status-pill" id="badge-telemetry" title="Fonte ativa de sensores de hardware">
-        <span class="dot dot-warn" id="dot-telemetry"></span>
-        <div class="pill-text">
-          <span class="pill-label">Telemetria</span>
-          <strong class="pill-value" id="val-telemetry-source">Conectando...</strong>
+      <div class="status-badges">
+        <div class="status-pill" id="badge-api" title="Status da API local (Bionic / LM Studio)">
+          <span class="dot dot-warn" id="dot-api"></span>
+          <div class="pill-text">
+            <span class="pill-label">API Local</span>
+            <strong class="pill-value" id="val-api-status">Verificando...</strong>
+          </div>
         </div>
-      </div>
 
-      <div class="status-pill" id="badge-os" title="Sistema operacional e GPU detectada">
-        <span class="dot dot-cyan"></span>
-        <div class="pill-text">
-          <span class="pill-label">Ambiente</span>
-          <strong class="pill-value" id="val-os-detail">Detectando...</strong>
+        <div class="status-pill" id="badge-telemetry" title="Fonte ativa de sensores de hardware">
+          <span class="dot dot-warn" id="dot-telemetry"></span>
+          <div class="pill-text">
+            <span class="pill-label">Telemetria</span>
+            <strong class="pill-value" id="val-telemetry-source">Conectando...</strong>
+          </div>
+        </div>
+
+        <div class="status-pill" id="badge-os" title="Sistema operacional detectado">
+          <span class="dot dot-neutral"></span>
+          <div class="pill-text">
+            <span class="pill-label">Ambiente</span>
+            <strong class="pill-value" id="val-os-detail">Detectando...</strong>
+          </div>
         </div>
       </div>
     </div>
   </header>
 
   <!-- Banner de Alertas / Avisos Amigáveis -->
-  <div id="alert-banner" class="alert-banner hidden" role="alert">
-    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
-      <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
-      <line x1="12" y1="9" x2="12" y2="13" />
-      <line x1="12" y1="17" x2="12.01" y2="17" />
-    </svg>
-    <span id="alert-banner-text"></span>
-    <button type="button" class="btn-icon-close" id="btn-close-alert" title="Fechar aviso">&times;</button>
+  <div class="banner-wrap">
+    <div id="alert-banner" class="alert-banner hidden" role="alert">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+        <line x1="12" y1="9" x2="12" y2="13" />
+        <line x1="12" y1="17" x2="12.01" y2="17" />
+      </svg>
+      <span id="alert-banner-text"></span>
+      <button type="button" class="btn-icon-close" id="btn-close-alert" title="Fechar aviso">&times;</button>
+    </div>
   </div>
 
   <main class="container">
+    <!-- Barra em Destaque: Nome do Integrante + Seletor Dinâmico de Modelo -->
+    <section class="hero-bar" aria-label="Identificação e seleção de modelo">
+      <div class="hero-field" id="member-field-wrap">
+        <div class="field-label-row">
+          <label for="input-member">Nome do Integrante</label>
+          <span class="member-hint" id="member-hint">Preencha seu nome antes de iniciar</span>
+        </div>
+        <input
+          type="text"
+          id="input-member"
+          class="input-hero"
+          placeholder="Digite seu nome (ex: Cauê)"
+          autocomplete="name"
+        />
+      </div>
+
+      <div class="hero-field hero-field-model">
+        <div class="field-label-row">
+          <label for="select-model">Modelo Instalado na Máquina</label>
+          <span class="model-count-hint" id="model-count-hint">Buscando modelos...</span>
+        </div>
+        <div class="model-select-row">
+          <div class="select-wrap">
+            <select id="select-model" class="select-hero" disabled>
+              <option value="">Carregando modelos...</option>
+            </select>
+            <svg class="select-chevron" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+              <polyline points="6 9 12 15 18 9" />
+            </svg>
+          </div>
+          <button
+            type="button"
+            class="btn btn-secondary btn-refresh"
+            id="btn-refresh-models"
+            title="Atualizar lista de modelos instalados"
+          >
+            <svg id="icon-refresh-models" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+              <polyline points="23 4 23 10 17 10" />
+              <polyline points="1 20 1 14 7 14" />
+              <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
+            </svg>
+            <span>Atualizar modelos</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
     <!-- Cards de Telemetria ao Vivo -->
     <section class="kpi-grid" aria-label="Telemetria em tempo real">
-      <article class="kpi-card kpi-accent">
+      <article class="kpi-card kpi-highlight">
         <div class="kpi-header">
           <span>Velocidade</span>
           <span class="kpi-tag" id="kpi-token-source">Aguardando</span>
@@ -130,22 +181,16 @@
 
     <!-- Layout Principal em 2 Colunas: Configuração + Gráfico/Streaming -->
     <section class="workspace-grid">
-      <!-- Coluna Esquerda: Configuração, Metadados e Controles -->
+      <!-- Coluna Esquerda: Configuração e Controles -->
       <div class="panel config-panel">
         <div class="panel-header">
-          <h2>
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
-              <circle cx="12" cy="12" r="3" />
-              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
-            </svg>
-            Configuração &amp; Metadados
-          </h2>
-          <span class="badge-mini">Stateless (Sem Histórico)</span>
+          <h2>Configuração &amp; Parâmetros</h2>
+          <span class="badge-mini">Stateless</span>
         </div>
 
         <!-- Conexão API Local -->
         <div class="form-group">
-          <label for="input-api-url">Endpoint da API Local (OpenAI-compatible)</label>
+          <label for="input-api-url">Endpoint da API Local</label>
           <div class="input-row">
             <input type="text" id="input-api-url" value="http://localhost:1235/v1" placeholder="http://localhost:1235/v1" />
             <button type="button" class="btn btn-secondary btn-sm" id="btn-check-api">Testar</button>
@@ -159,19 +204,15 @@
 
         <!-- URL do LibreHardwareMonitor -->
         <div class="form-group">
-          <label for="input-lhm-url">LibreHardwareMonitor (Windows — Remote Web Server)</label>
+          <label for="input-lhm-url">LibreHardwareMonitor (Windows)</label>
           <div class="input-row">
             <input type="text" id="input-lhm-url" value="http://localhost:8085/data.json" placeholder="http://localhost:8085/data.json" />
             <button type="button" class="btn btn-secondary btn-sm" id="btn-apply-lhm">Aplicar</button>
           </div>
         </div>
 
-        <!-- Metadados do Experimento -->
-        <div class="form-grid-3">
-          <div class="form-group">
-            <label for="input-member">Nome do Integrante</label>
-            <input type="text" id="input-member" placeholder="Ex: Cauê" />
-          </div>
+        <!-- Metadados do Modelo -->
+        <div class="form-grid-2">
           <div class="form-group">
             <label for="input-quant">Quantização</label>
             <input type="text" id="input-quant" value="Q4_K_M" placeholder="Ex: Q4_K_M" />
@@ -192,19 +233,19 @@
         </div>
 
         <details class="advanced-details">
-          <summary>System Prompt (Opcional) &amp; Parâmetros Reprodutíveis</summary>
+          <summary>System Prompt &amp; Parâmetros Reprodutíveis</summary>
           <div class="details-body">
             <div class="form-group">
-              <label for="input-system-prompt">System Prompt</label>
+              <label for="input-system-prompt">System Prompt (Opcional)</label>
               <textarea id="input-system-prompt" rows="2"></textarea>
             </div>
             <div class="form-grid-5">
               <div class="form-group">
-                <label for="input-temp">temperature</label>
+                <label for="input-temp">temp</label>
                 <input type="number" id="input-temp" value="0.0" step="0.1" min="0" max="2" />
               </div>
               <div class="form-group">
-                <label for="input-max-tokens">max_tokens</label>
+                <label for="input-max-tokens">tokens</label>
                 <input type="number" id="input-max-tokens" value="512" step="16" min="16" max="8192" />
               </div>
               <div class="form-group">
@@ -216,7 +257,7 @@
                 <input type="number" id="input-top-p" value="1.0" step="0.05" min="0" max="1" />
               </div>
               <div class="form-group">
-                <label for="input-pause">Pausa (s)</label>
+                <label for="input-pause">pausa (s)</label>
                 <input type="number" id="input-pause" value="3" step="0.5" min="0" max="30" />
               </div>
             </div>
@@ -226,7 +267,7 @@
         <!-- Botões de Execução -->
         <div class="action-buttons">
           <button type="button" class="btn btn-primary btn-lg" id="btn-start-battery">
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor">
               <polygon points="5 3 19 12 5 21 5 3" />
             </svg>
             Iniciar Bateria — 1 Cold + 3 Warm
@@ -248,12 +289,7 @@
         <!-- Gráfico Temporal Canvas Nativo -->
         <div class="panel chart-panel">
           <div class="panel-header">
-            <h2>
-              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
-                <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
-              </svg>
-              Telemetria em Tempo Real (Últimos 60s)
-            </h2>
+            <h2>Telemetria em Tempo Real (60s)</h2>
             <div class="chart-legend">
               <span class="legend-item"><i class="swatch swatch-gpu"></i>GPU %</span>
               <span class="legend-item"><i class="swatch swatch-vram"></i>VRAM %</span>
@@ -269,13 +305,7 @@
         <!-- Área de Resposta em Streaming -->
         <div class="panel stream-panel">
           <div class="panel-header">
-            <h2>
-              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
-                <polyline points="4 17 10 11 4 5" />
-                <line x1="12" y1="19" x2="20" y2="19" />
-              </svg>
-              Resposta em Streaming
-            </h2>
+            <h2>Resposta em Streaming</h2>
             <div class="stream-meta">
               <span id="stream-phase-badge" class="badge-phase">Ocioso</span>
               <span id="stream-live-stats" class="stream-stats">0 chunks · 0,0s</span>
@@ -296,21 +326,14 @@
     <section class="panel results-panel">
       <div class="panel-header results-header">
         <div>
-          <h2>
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
-              <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
-              <line x1="3" y1="9" x2="21" y2="9" />
-              <line x1="9" y1="21" x2="9" y2="9" />
-            </svg>
-            Resultados da Bateria
-          </h2>
+          <h2>Resultados da Bateria</h2>
           <p class="panel-desc" id="results-summary-meta">
             Execute a bateria (1 Cold + 3 Warm) para calcular automaticamente a Média Warm e detectar spillover.
           </p>
         </div>
 
         <div class="export-actions">
-          <button type="button" class="btn btn-cyan" id="btn-copy-tsv" disabled>
+          <button type="button" class="btn btn-secondary" id="btn-copy-tsv" disabled>
             Copiar Linha para Planilha (TSV)
           </button>
           <button type="button" class="btn btn-secondary" id="btn-export-csv" disabled>

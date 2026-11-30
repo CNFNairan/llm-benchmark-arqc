@@ -20,11 +20,23 @@ FALLBACK_API_URL = "http://localhost:1234/v1"
 
 
 @dataclass
+class ModelInfo:
+    id: str
+    loaded: Optional[bool] = None
+    state_label: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class ApiStatus:
     connected: bool
     api_url: str
     model_id: Optional[str] = None
     models: list[str] | None = None
+    models_info: list[dict[str, Any]] | None = None
+    models_source: str = "v1"
     error: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -59,30 +71,94 @@ def normalize_api_url(url: str) -> str:
     return cleaned
 
 
-async def check_api_models(api_url: str, timeout: float = 2.5) -> ApiStatus:
-    """Consulta GET /v1/models para detectar status da conexão e modelo carregado."""
+def _api_origin(api_url: str) -> str:
+    """Extrai a origem base (sem /v1) para consultar endpoints estendidos como /api/v0/models."""
     base = normalize_api_url(api_url)
-    url = f"{base}/models"
+    if base.endswith("/v1"):
+        return base[:-3]
+    return base
+
+
+async def check_api_models(api_url: str, timeout: float = 3.0) -> ApiStatus:
+    """
+    Lista todos os modelos disponíveis na máquina via Bionic / LM Studio.
+    Tenta primeiro o endpoint estendido GET /api/v0/models (para saber quais
+    estão carregados na memória vs. no disco) e faz fallback transparente para
+    GET /v1/models. Ignora modelos puramente de embedding.
+    """
+    base = normalize_api_url(api_url)
+    origin = _api_origin(base)
+    v0_url = f"{origin}/api/v0/models"
+    v1_url = f"{base}/models"
+
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(timeout)) as client:
-            resp = await client.get(url)
-            if resp.status_code != 200:
-                return ApiStatus(
-                    connected=False,
-                    api_url=base,
-                    models=[],
-                    error=f"Servidor respondeu HTTP {resp.status_code} em {url}.",
-                )
-            payload = resp.json()
-            raw_models = payload.get("data", []) if isinstance(payload, dict) else []
-            model_ids = [
-                str(m.get("id"))
-                for m in raw_models
-                if isinstance(m, dict) and m.get("id")
-            ]
-            # Filtra modelos de embedding caso existam, priorizando o LLM carregado
-            chat_models = [m for m in model_ids if "embed" not in m.lower()]
-            selected = chat_models[0] if chat_models else (model_ids[0] if model_ids else None)
+            models_info: list[ModelInfo] = []
+            source = "v1"
+
+            # 1. Tenta /api/v0/models (LM Studio / Bionic estendido)
+            try:
+                v0_resp = await client.get(v0_url)
+                if v0_resp.status_code == 200:
+                    v0_payload = v0_resp.json()
+                    raw_v0 = v0_payload.get("data", []) if isinstance(v0_payload, dict) else []
+                    if isinstance(raw_v0, list) and raw_v0:
+                        for item in raw_v0:
+                            if not isinstance(item, dict) or not item.get("id"):
+                                continue
+                            m_id = str(item["id"])
+                            m_type = str(item.get("type", "")).lower()
+                            if m_type == "embeddings" or "embed" in m_id.lower():
+                                continue
+                            raw_state = str(item.get("state", "")).lower()
+                            if raw_state == "loaded":
+                                loaded: Optional[bool] = True
+                                state_label = "carregado"
+                            elif raw_state in ("not-loaded", "unloaded", "available"):
+                                loaded = False
+                                state_label = "no disco"
+                            else:
+                                loaded = None
+                                state_label = ""
+                            models_info.append(
+                                ModelInfo(id=m_id, loaded=loaded, state_label=state_label)
+                            )
+                        if models_info:
+                            source = "v0"
+                            # Carregados primeiro, depois ordem alfabética
+                            models_info.sort(
+                                key=lambda m: (0 if m.loaded is True else 1, m.id.lower())
+                            )
+            except Exception:
+                # Silenciosamente cai para /v1/models
+                pass
+
+            # 2. Fallback para /v1/models padrão OpenAI
+            if not models_info:
+                resp = await client.get(v1_url)
+                if resp.status_code != 200:
+                    return ApiStatus(
+                        connected=False,
+                        api_url=base,
+                        models=[],
+                        models_info=[],
+                        error=f"Servidor respondeu HTTP {resp.status_code} em {v1_url}.",
+                    )
+                payload = resp.json()
+                raw_models = payload.get("data", []) if isinstance(payload, dict) else []
+                seen: set[str] = set()
+                for m in raw_models:
+                    if not isinstance(m, dict) or not m.get("id"):
+                        continue
+                    m_id = str(m["id"])
+                    if "embed" in m_id.lower() or m_id in seen:
+                        continue
+                    seen.add(m_id)
+                    models_info.append(ModelInfo(id=m_id, loaded=None, state_label=""))
+                source = "v1"
+
+            model_ids = [m.id for m in models_info]
+            selected = model_ids[0] if model_ids else None
 
             if not selected:
                 return ApiStatus(
@@ -90,7 +166,9 @@ async def check_api_models(api_url: str, timeout: float = 2.5) -> ApiStatus:
                     api_url=base,
                     model_id=None,
                     models=[],
-                    error="Servidor conectado, mas nenhum modelo está carregado no Bionic / LM Studio.",
+                    models_info=[],
+                    models_source=source,
+                    error="Servidor conectado, mas nenhum modelo de chat foi encontrado no Bionic / LM Studio.",
                 )
 
             return ApiStatus(
@@ -98,6 +176,8 @@ async def check_api_models(api_url: str, timeout: float = 2.5) -> ApiStatus:
                 api_url=base,
                 model_id=selected,
                 models=model_ids,
+                models_info=[m.to_dict() for m in models_info],
+                models_source=source,
                 error=None,
             )
     except httpx.ConnectError:
@@ -105,6 +185,7 @@ async def check_api_models(api_url: str, timeout: float = 2.5) -> ApiStatus:
             connected=False,
             api_url=base,
             models=[],
+            models_info=[],
             error=f"Não foi possível conectar em {base}. Verifique se o servidor local do Bionic (1235) ou LM Studio (1234) está ligado.",
         )
     except httpx.TimeoutException:
@@ -112,14 +193,16 @@ async def check_api_models(api_url: str, timeout: float = 2.5) -> ApiStatus:
             connected=False,
             api_url=base,
             models=[],
-            error=f"Tempo esgotado ao consultar {url}.",
+            models_info=[],
+            error=f"Tempo esgotado ao consultar {v1_url}.",
         )
     except Exception as exc:
         return ApiStatus(
             connected=False,
             api_url=base,
             models=[],
-            error=f"Erro ao consultar {url}: {exc}",
+            models_info=[],
+            error=f"Erro ao consultar {v1_url}: {exc}",
         )
 
 
@@ -183,7 +266,8 @@ async def run_streaming_completion(
     stats_info: Optional[dict[str, Any]] = None
     reported_model = model_id
 
-    timeout = httpx.Timeout(connect=10.0, read=300.0, write=15.0, pool=10.0)
+    # Timeout generoso (300s) para suportar carregamento sob demanda de modelos grandes do disco para VRAM/RAM
+    timeout = httpx.Timeout(connect=15.0, read=300.0, write=30.0, pool=15.0)
 
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:

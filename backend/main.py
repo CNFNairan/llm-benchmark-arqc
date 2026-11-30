@@ -54,6 +54,7 @@ DEFAULT_BENCHMARK_PROMPT = (
 class BenchmarkConfig(BaseModel):
     api_url: str = Field(default=DEFAULT_API_URL)
     lhm_url: str = Field(default="http://localhost:8085/data.json")
+    model: Optional[str] = None
     model_id: Optional[str] = None
     mode: str = Field(default="battery")  # "battery" (1 Cold + 3 Warm) ou "quick" (1 run)
     prompt: str = Field(default=DEFAULT_BENCHMARK_PROMPT)
@@ -260,13 +261,14 @@ class BenchmarkOrchestrator:
         status = await check_api_models(api_url)
         if not status.connected:
             raise HTTPException(status_code=503, detail=status.error or "API local desconectada.")
-        if not status.model_id and not config.model_id:
+        requested_model = (config.model or config.model_id or "").strip() or None
+        if not status.model_id and not requested_model:
             raise HTTPException(
                 status_code=400,
-                detail="Nenhum modelo carregado no Bionic / LM Studio. Carregue um modelo antes de iniciar.",
+                detail="Nenhum modelo selecionado ou disponível no Bionic / LM Studio.",
             )
 
-        selected_model = config.model_id or status.model_id or ""
+        selected_model = requested_model or status.model_id or ""
         self.cancel_event.clear()
         self.is_running = True
         self.session_timeseries = []
@@ -393,7 +395,8 @@ class BenchmarkOrchestrator:
                         "phase": phase_key,
                         "step": idx,
                         "total_steps": total_steps,
-                        "message": f"Executando {phase_label} ({idx}/{total_steps})...",
+                        "message": f"{phase_label} ({idx}/{total_steps}) — Aguardando modelo carregar e iniciar geração...",
+                        "waiting_first_token": True,
                         "clear_stream": True,
                     }
                 )
@@ -567,6 +570,12 @@ async def get_defaults() -> dict[str, Any]:
         "pause_seconds": 3.0,
         "os_detail": orchestrator.collector.os_detail,
     }
+
+
+@app.get("/api/models")
+async def get_models(api_url: str = DEFAULT_API_URL) -> dict[str, Any]:
+    status = await check_api_models(api_url)
+    return status.to_dict()
 
 
 @app.get("/api/llm/status")
