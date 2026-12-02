@@ -9,6 +9,8 @@
   const MAX_HISTORY = 200; // ~60 segundos a 300ms
   const LS_MEMBER_KEY = "llm_bench_member_name";
   const LS_MODEL_KEY = "llm_bench_selected_model";
+  const LS_CTX_KEY = "llm_bench_context_length";
+  const LS_SAMPLING_KEY = "llm_bench_sampling_ms";
 
   const state = {
     defaults: null,
@@ -89,6 +91,7 @@
     inputSeed: document.getElementById("input-seed"),
     inputTopP: document.getElementById("input-top-p"),
     inputPause: document.getElementById("input-pause"),
+    selectSamplingMs: document.getElementById("select-sampling-ms"),
 
     btnStartBattery: document.getElementById("btn-start-battery"),
     btnStartQuick: document.getElementById("btn-start-quick"),
@@ -153,7 +156,7 @@
     }
   }
 
-  // ---------- Persistência do Nome do Integrante ----------
+  // ---------- Persistência do Nome do Integrante, Contexto e Amostragem ----------
   function updateMemberHighlight() {
     const val = el.inputMember.value.trim();
     const isEmpty = val.length === 0;
@@ -161,14 +164,21 @@
     el.memberHint.classList.toggle("filled", !isEmpty);
   }
 
-  function initMemberPersistence() {
+  function initLocalPersistence() {
     try {
-      const saved = localStorage.getItem(LS_MEMBER_KEY);
-      if (saved) {
-        el.inputMember.value = saved;
+      const savedMember = localStorage.getItem(LS_MEMBER_KEY);
+      if (savedMember) {
+        el.inputMember.value = savedMember;
+      }
+      const savedCtx = localStorage.getItem(LS_CTX_KEY);
+      el.inputCtx.value = savedCtx && savedCtx.trim() ? savedCtx : "8192";
+
+      const savedSampling = localStorage.getItem(LS_SAMPLING_KEY);
+      if (savedSampling && ["300", "500", "1000"].includes(savedSampling)) {
+        el.selectSamplingMs.value = savedSampling;
       }
     } catch (_e) {
-      // ignora erro de storage
+      el.inputCtx.value = "8192";
     }
     updateMemberHighlight();
 
@@ -176,6 +186,32 @@
       updateMemberHighlight();
       try {
         localStorage.setItem(LS_MEMBER_KEY, el.inputMember.value.trim());
+      } catch (_e) {
+        // ignora
+      }
+    });
+
+    el.inputCtx.addEventListener("input", () => {
+      try {
+        localStorage.setItem(LS_CTX_KEY, el.inputCtx.value.trim());
+      } catch (_e) {
+        // ignora
+      }
+    });
+
+    el.selectSamplingMs.addEventListener("change", async () => {
+      const ms = Number(el.selectSamplingMs.value) || 300;
+      try {
+        localStorage.setItem(LS_SAMPLING_KEY, String(ms));
+      } catch (_e) {
+        // ignora
+      }
+      try {
+        await fetch("/api/telemetry/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sampling_interval_ms: ms }),
+        });
       } catch (_e) {
         // ignora
       }
@@ -192,11 +228,14 @@
       el.inputLhmUrl.value = data.lhm_url;
       el.inputPrompt.value = data.prompt;
       el.inputSystemPrompt.value = data.system_prompt;
-      el.inputTemp.value = data.temperature;
+      el.inputTemp.value = "0";
       el.inputMaxTokens.value = data.max_tokens;
       el.inputSeed.value = data.seed;
       el.inputTopP.value = data.top_p;
       el.inputPause.value = data.pause_seconds;
+      if (!el.inputCtx.value.trim()) {
+        el.inputCtx.value = data.context_length || "8192";
+      }
       el.valOsDetail.textContent = data.os_detail || "Local";
       updatePortChips();
     } catch (_err) {
@@ -208,11 +247,17 @@
     if (!state.defaults) return;
     el.inputPrompt.value = state.defaults.prompt;
     el.inputSystemPrompt.value = state.defaults.system_prompt;
-    el.inputTemp.value = state.defaults.temperature;
+    el.inputTemp.value = "0";
     el.inputMaxTokens.value = state.defaults.max_tokens;
     el.inputSeed.value = state.defaults.seed;
     el.inputTopP.value = state.defaults.top_p;
     el.inputPause.value = state.defaults.pause_seconds;
+    el.inputCtx.value = state.defaults.context_length || "8192";
+    try {
+      localStorage.setItem(LS_CTX_KEY, el.inputCtx.value);
+    } catch (_e) {
+      // ignora
+    }
     showToast("Prompt e parâmetros restaurados para o padrão oficial.");
   }
 
@@ -735,14 +780,15 @@
       mode,
       prompt: el.inputPrompt.value,
       system_prompt: el.inputSystemPrompt.value,
-      temperature: Number(el.inputTemp.value) || 0.0,
+      temperature: 0.0,
       max_tokens: Number(el.inputMaxTokens.value) || 512,
       seed: Number(el.inputSeed.value) || 42,
       top_p: Number(el.inputTopP.value) || 1.0,
       pause_seconds: Number(el.inputPause.value) >= 0 ? Number(el.inputPause.value) : 3.0,
+      sampling_interval_ms: Number(el.selectSamplingMs.value) || 300,
       member_name: el.inputMember.value.trim(),
       quantization: el.inputQuant.value.trim(),
-      context_length: el.inputCtx.value.trim(),
+      context_length: el.inputCtx.value.trim() || "8192",
     };
   }
 
@@ -860,72 +906,23 @@
     URL.revokeObjectURL(url);
   }
 
-  function exportCsv() {
+  async function exportCsv() {
     if (!state.lastReportSummary) return;
-    const meta = state.lastReportSummary.metadata || {};
-    const rows = [...state.runs];
-    if (state.warmAverage) rows.push(state.warmAverage);
-
-    const headers = [
-      "Integrante",
-      "SO",
-      "GPU",
-      "Modelo",
-      "Quantizacao",
-      "Contexto",
-      "Fase",
-      "Tokens_por_s",
-      "TTFT_ms",
-      "Decode_s",
-      "Tempo_Total_s",
-      "Tokens_Gerados",
-      "Origem_Tokens",
-      "Pico_VRAM_GB",
-      "Pico_RAM_GB",
-      "GPU_Max_Pct",
-      "Temp_Max_GPU_C",
-      "Spillover",
-      "Motivo_Spillover",
-    ];
-
-    const esc = (v) => {
-      const s = v === null || v === undefined ? "" : String(v);
-      return /[",;\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-    };
-
-    const lines = [headers.join(",")];
-    for (const r of rows) {
-      lines.push(
-        [
-          meta.member_name || "",
-          meta.os_detail || "",
-          meta.gpu_name || "",
-          meta.model_id || "",
-          meta.quantization || "",
-          meta.context_length || "",
-          r.label || r.phase,
-          r.tokens_per_second ?? "",
-          r.ttft_ms ?? "",
-          r.decode_time_s ?? "",
-          r.total_time_s ?? "",
-          r.tokens_generated ?? "",
-          r.token_source ?? "",
-          r.vram_peak_gb ?? "",
-          r.ram_peak_gb ?? "",
-          r.gpu_max_percent ?? "",
-          r.gpu_max_temp_c ?? "",
-          r.spillover ? "Sim" : "Nao",
-          r.spillover_reason || "",
-        ]
-          .map(esc)
-          .join(",")
-      );
+    try {
+      const resp = await fetch("/api/benchmark/export/csv");
+      if (!resp.ok) {
+        showAlert("Relatório CSV indisponível no servidor.", true);
+        return;
+      }
+      const csvText = await resp.text();
+      const meta = state.lastReportSummary.metadata || {};
+      const safeMember = (meta.member_name || "benchmark").replace(/[^a-zA-Z0-9_-]/g, "_");
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+      downloadFile(`benchmark_${safeMember}_${stamp}.csv`, csvText, "text/csv;charset=utf-8");
+      showToast("Arquivo CSV completo (Cold resumo + Warm amostra a amostra) exportado.");
+    } catch (_e) {
+      showAlert("Falha ao baixar o CSV completo do servidor.", true);
     }
-
-    const safeMember = (meta.member_name || "benchmark").replace(/[^a-zA-Z0-9_-]/g, "_");
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-    downloadFile(`benchmark_${safeMember}_${stamp}.csv`, lines.join("\n"), "text/csv;charset=utf-8");
-    showToast("Arquivo CSV exportado.");
   }
 
   async function exportJson() {
@@ -996,7 +993,7 @@
 
   // ---------- Inicialização ----------
   async function init() {
-    initMemberPersistence();
+    initLocalPersistence();
     await loadDefaults();
     connectWebSocket();
     await autoDetectApi();

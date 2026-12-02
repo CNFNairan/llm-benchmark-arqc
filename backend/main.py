@@ -2,14 +2,19 @@
 Servidor principal FastAPI do LLM Benchmark Studio (ARQC).
 
 - Serve o frontend estático (100% offline) na raiz http://localhost:8000
-- Transmite telemetria de hardware a cada 300 ms via WebSocket (/ws)
+- Transmite telemetria de hardware via WebSocket (/ws) em cadência configurável (300ms / 500ms / 1s)
 - Orquestra a Bateria Padronizada (Baseline 2s + 1 Cold + 3 Warm) e Teste Rápido (1 execução)
-- Permite abortar a qualquer momento e exportar resultados completos (JSON/CSV/TSV)
+- Temperatura travada em 0.0 em todas as requisições e contexto padrão 8192 (editável)
+- Exporta JSON completo (com respostas completas e raciocínio) e CSV estruturado
+  (Cold apenas resumo/pico + Warm completo amostra por amostra + resumos + Média Warm)
 """
 
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
+import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -17,7 +22,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -38,6 +43,10 @@ from backend.telemetry import (
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
 
+DEFAULT_CONTEXT_LENGTH = "8192"
+DEFAULT_SAMPLING_INTERVAL_MS = 300
+ALLOWED_SAMPLING_INTERVALS_MS = (300, 500, 1000)
+
 DEFAULT_SYSTEM_PROMPT = (
     "Você é um assistente técnico especialista em Arquitetura de Computadores. "
     "Responda em Português (Brasil) de forma clara, objetiva e bem estruturada."
@@ -50,6 +59,22 @@ DEFAULT_BENCHMARK_PROMPT = (
     "(write-through vs write-back) e o impacto de cache misses no desempenho do pipeline da CPU."
 )
 
+RUN_NAME_MAP = {
+    "baseline": "Baseline",
+    "cold": "Cold",
+    "warm_1": "Warm 1",
+    "warm_2": "Warm 2",
+    "warm_3": "Warm 3",
+    "quick": "Teste Rápido",
+    "warm_avg": "Media Warm (2-4)",
+}
+
+
+def _normalize_sampling_ms(value: Optional[int]) -> int:
+    if value in ALLOWED_SAMPLING_INTERVALS_MS:
+        return int(value)
+    return DEFAULT_SAMPLING_INTERVAL_MS
+
 
 class BenchmarkConfig(BaseModel):
     api_url: str = Field(default=DEFAULT_API_URL)
@@ -59,26 +84,29 @@ class BenchmarkConfig(BaseModel):
     mode: str = Field(default="battery")  # "battery" (1 Cold + 3 Warm) ou "quick" (1 run)
     prompt: str = Field(default=DEFAULT_BENCHMARK_PROMPT)
     system_prompt: str = Field(default=DEFAULT_SYSTEM_PROMPT)
-    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    temperature: float = Field(default=0.0)
     max_tokens: int = Field(default=512, ge=16, le=8192)
     seed: int = Field(default=42)
     top_p: float = Field(default=1.0, ge=0.0, le=1.0)
     pause_seconds: float = Field(default=3.0, ge=0.0, le=30.0)
+    sampling_interval_ms: int = Field(default=DEFAULT_SAMPLING_INTERVAL_MS)
     # Metadados do integrante / experimento
     member_name: str = Field(default="")
     quantization: str = Field(default="Q4_K_M")
-    context_length: str = Field(default="4096")
+    context_length: str = Field(default=DEFAULT_CONTEXT_LENGTH)
     notes: str = Field(default="")
 
 
 class TelemetryConfigUpdate(BaseModel):
-    lhm_url: str
+    lhm_url: Optional[str] = None
+    sampling_interval_ms: Optional[int] = None
 
 
 @dataclass
 class RunRecord:
     phase: str  # "baseline", "cold", "warm_1", "warm_2", "warm_3", "quick"
     label: str
+    timestamp_utc: str = ""
     ttft_ms: Optional[float] = None
     decode_time_s: Optional[float] = None
     total_time_s: Optional[float] = None
@@ -88,6 +116,7 @@ class RunRecord:
     vram_peak_gb: Optional[float] = None
     vram_peak_percent: Optional[float] = None
     ram_peak_gb: Optional[float] = None
+    ram_peak_percent: Optional[float] = None
     ram_delta_gb: Optional[float] = None
     gpu_max_percent: Optional[float] = None
     gpu_max_temp_c: Optional[float] = None
@@ -97,7 +126,11 @@ class RunRecord:
     spillover: bool = False
     spillover_reason: str = "Sem spillover detectado"
     response_text: str = ""
+    resposta_completa: str = ""
+    reasoning_content: str = ""
+    prompt_enviado: str = ""
     samples_count: int = 0
+    warm_samples: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -129,6 +162,364 @@ class ConnectionManager:
             self.active.discard(ws)
 
 
+def _format_warm_sample(
+    run_nome: str,
+    sample: TelemetrySample,
+    elapsed_s: float,
+    fase: str,
+    tokens_acumulados: int,
+    tokens_por_s_instantaneo: float,
+    baseline_ram_gb: float,
+) -> dict[str, Any]:
+    spillover_inst = detect_spillover(baseline_ram_gb, [sample]).detected
+    ts_iso = datetime.fromtimestamp(sample.timestamp, tz=timezone.utc).isoformat()
+    return {
+        "run_nome": run_nome,
+        "timestamp": ts_iso,
+        "tempo_decorrido_s": round(max(elapsed_s, 0.0), 2),
+        "fase": fase,
+        "cpu_pct": sample.cpu_percent,
+        "ram_usada_gb": sample.ram_used_gb,
+        "ram_total_gb": sample.ram_total_gb,
+        "ram_pct": sample.ram_percent,
+        "gpu_pct": sample.gpu_percent,
+        "vram_usada_gb": sample.vram_used_gb,
+        "vram_total_gb": sample.vram_total_gb,
+        "gpu_compartilhada_gb": sample.gpu_shared_used_gb,
+        "temp_gpu_c": sample.gpu_temp_c,
+        "temp_cpu_c": sample.cpu_temp_c,
+        "tokens_acumulados": tokens_acumulados,
+        "tokens_por_s_instantaneo": round(tokens_por_s_instantaneo, 2),
+        "spillover": spillover_inst,
+    }
+
+
+def build_report_csv(report: dict[str, Any]) -> str:
+    """
+    Constrói o CSV completo da bateria na ordem padronizada:
+      1. Baseline (tipo_registro = "baseline")
+      2. Cold (tipo_registro = "resumo_cold") — apenas 1 linha de resumo/pico
+      3. Warm 1, Warm 2, Warm 3 — todas as amostras (tipo_registro = "amostra_warm")
+         seguidas de 1 linha de resumo (tipo_registro = "resumo_warm") por rodada
+      4. Media Warm (2-4) (tipo_registro = "media_warm")
+    """
+    meta = report.get("metadata") or {}
+    params = report.get("parameters") or {}
+    runs = report.get("runs") or []
+    warm_avg = report.get("warm_average")
+
+    headers = [
+        "tipo_registro",
+        "integrante",
+        "so",
+        "gpu",
+        "modelo",
+        "quantizacao",
+        "contexto",
+        "temperatura",
+        "run_nome",
+        "timestamp",
+        "tempo_decorrido_s",
+        "fase",
+        "ttft_ms",
+        "decode_s",
+        "tempo_total_s",
+        "tokens_acumulados",
+        "tokens_gerados",
+        "tokens_por_s",
+        "origem_tokens",
+        "cpu_pct",
+        "ram_usada_gb",
+        "ram_total_gb",
+        "ram_pct",
+        "gpu_pct",
+        "vram_usada_gb",
+        "vram_total_gb",
+        "gpu_compartilhada_gb",
+        "temp_gpu_c",
+        "temp_cpu_c",
+        "spillover",
+        "motivo_spillover",
+        "resposta_completa",
+        "reasoning_content",
+        "prompt_enviado",
+    ]
+
+    output = io.StringIO()
+    writer = csv.writer(output, lineterminator="\n")
+    writer.writerow(headers)
+
+    def _v(val: Any) -> Any:
+        return "" if val is None else val
+
+    def _spill(flag: Any) -> str:
+        return "Sim" if bool(flag) else "Não"
+
+    member = meta.get("member_name", "")
+    os_detail = meta.get("os_detail", "")
+    gpu_name = meta.get("gpu_name", "")
+    model_id = meta.get("model_id", "")
+    quant = meta.get("quantization", "")
+    ctx = meta.get("context_length", DEFAULT_CONTEXT_LENGTH)
+    temp_val = params.get("temperature", 0.0)
+    ram_total_meta = meta.get("ram_total_gb")
+    vram_total_meta = meta.get("vram_total_gb")
+    prompt_sent = meta.get("prompt_enviado") or params.get("prompt", "")
+
+    for run in runs:
+        phase = str(run.get("phase", ""))
+        run_nome = RUN_NAME_MAP.get(phase, run.get("label") or phase)
+
+        # 1. Baseline
+        if phase == "baseline":
+            writer.writerow(
+                [
+                    "baseline",
+                    member,
+                    os_detail,
+                    gpu_name,
+                    model_id,
+                    quant,
+                    ctx,
+                    temp_val,
+                    "Baseline",
+                    run.get("timestamp_utc") or report.get("timestamp_utc", ""),
+                    "",
+                    "baseline",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    _v(run.get("cpu_max_percent")),
+                    _v(run.get("ram_peak_gb")),
+                    _v(ram_total_meta),
+                    _v(run.get("ram_peak_percent")),
+                    _v(run.get("gpu_max_percent")),
+                    _v(run.get("vram_peak_gb")),
+                    _v(vram_total_meta),
+                    _v(run.get("gpu_shared_peak_gb")),
+                    _v(run.get("gpu_max_temp_c")),
+                    _v(run.get("cpu_max_temp_c")),
+                    "Não",
+                    run.get("spillover_reason", "Referência em repouso"),
+                    "",
+                    "",
+                    prompt_sent,
+                ]
+            )
+            continue
+
+        # 2. Cold (Run 1) — SOMENTE 1 linha de resumo/pico (sem série temporal)
+        if phase == "cold":
+            writer.writerow(
+                [
+                    "resumo_cold",
+                    member,
+                    os_detail,
+                    gpu_name,
+                    model_id,
+                    quant,
+                    ctx,
+                    temp_val,
+                    "Cold",
+                    run.get("timestamp_utc", ""),
+                    "",
+                    "resumo",
+                    _v(run.get("ttft_ms")),
+                    _v(run.get("decode_time_s")),
+                    _v(run.get("total_time_s")),
+                    "",
+                    _v(run.get("tokens_generated")),
+                    _v(run.get("tokens_per_second")),
+                    _v(run.get("token_source")),
+                    _v(run.get("cpu_max_percent")),
+                    _v(run.get("ram_peak_gb")),
+                    _v(ram_total_meta),
+                    _v(run.get("ram_peak_percent")),
+                    _v(run.get("gpu_max_percent")),
+                    _v(run.get("vram_peak_gb")),
+                    _v(vram_total_meta),
+                    _v(run.get("gpu_shared_peak_gb")),
+                    _v(run.get("gpu_max_temp_c")),
+                    _v(run.get("cpu_max_temp_c")),
+                    _spill(run.get("spillover")),
+                    run.get("spillover_reason", ""),
+                    run.get("resposta_completa") or run.get("response_text", ""),
+                    run.get("reasoning_content", ""),
+                    run.get("prompt_enviado") or prompt_sent,
+                ]
+            )
+            continue
+
+        # 3. Rodadas Warm (Warm 1, Warm 2, Warm 3): todas as amostras + 1 linha de resumo
+        if phase.startswith("warm_"):
+            for sample in run.get("warm_samples") or []:
+                writer.writerow(
+                    [
+                        "amostra_warm",
+                        member,
+                        os_detail,
+                        gpu_name,
+                        model_id,
+                        quant,
+                        ctx,
+                        temp_val,
+                        sample.get("run_nome") or run_nome,
+                        sample.get("timestamp", ""),
+                        f"{float(sample.get('tempo_decorrido_s', 0.0)):.2f}",
+                        sample.get("fase", ""),
+                        "",
+                        "",
+                        "",
+                        _v(sample.get("tokens_acumulados")),
+                        "",
+                        _v(sample.get("tokens_por_s_instantaneo")),
+                        "",
+                        _v(sample.get("cpu_pct")),
+                        _v(sample.get("ram_usada_gb")),
+                        _v(sample.get("ram_total_gb")),
+                        _v(sample.get("ram_pct")),
+                        _v(sample.get("gpu_pct")),
+                        _v(sample.get("vram_usada_gb")),
+                        _v(sample.get("vram_total_gb")),
+                        _v(sample.get("gpu_compartilhada_gb")),
+                        _v(sample.get("temp_gpu_c")),
+                        _v(sample.get("temp_cpu_c")),
+                        _spill(sample.get("spillover")),
+                        "",
+                        "",
+                        "",
+                        "",
+                    ]
+                )
+
+            writer.writerow(
+                [
+                    "resumo_warm",
+                    member,
+                    os_detail,
+                    gpu_name,
+                    model_id,
+                    quant,
+                    ctx,
+                    temp_val,
+                    run_nome,
+                    run.get("timestamp_utc", ""),
+                    "",
+                    "resumo",
+                    _v(run.get("ttft_ms")),
+                    _v(run.get("decode_time_s")),
+                    _v(run.get("total_time_s")),
+                    "",
+                    _v(run.get("tokens_generated")),
+                    _v(run.get("tokens_per_second")),
+                    _v(run.get("token_source")),
+                    _v(run.get("cpu_max_percent")),
+                    _v(run.get("ram_peak_gb")),
+                    _v(ram_total_meta),
+                    _v(run.get("ram_peak_percent")),
+                    _v(run.get("gpu_max_percent")),
+                    _v(run.get("vram_peak_gb")),
+                    _v(vram_total_meta),
+                    _v(run.get("gpu_shared_peak_gb")),
+                    _v(run.get("gpu_max_temp_c")),
+                    _v(run.get("cpu_max_temp_c")),
+                    _spill(run.get("spillover")),
+                    run.get("spillover_reason", ""),
+                    run.get("resposta_completa") or run.get("response_text", ""),
+                    run.get("reasoning_content", ""),
+                    run.get("prompt_enviado") or prompt_sent,
+                ]
+            )
+            continue
+
+        # Teste Rápido (1 execução)
+        writer.writerow(
+            [
+                "resumo_quick",
+                member,
+                os_detail,
+                gpu_name,
+                model_id,
+                quant,
+                ctx,
+                temp_val,
+                run_nome,
+                run.get("timestamp_utc", ""),
+                "",
+                "resumo",
+                _v(run.get("ttft_ms")),
+                _v(run.get("decode_time_s")),
+                _v(run.get("total_time_s")),
+                "",
+                _v(run.get("tokens_generated")),
+                _v(run.get("tokens_per_second")),
+                _v(run.get("token_source")),
+                _v(run.get("cpu_max_percent")),
+                _v(run.get("ram_peak_gb")),
+                _v(ram_total_meta),
+                _v(run.get("ram_peak_percent")),
+                _v(run.get("gpu_max_percent")),
+                _v(run.get("vram_peak_gb")),
+                _v(vram_total_meta),
+                _v(run.get("gpu_shared_peak_gb")),
+                _v(run.get("gpu_max_temp_c")),
+                _v(run.get("cpu_max_temp_c")),
+                _spill(run.get("spillover")),
+                run.get("spillover_reason", ""),
+                run.get("resposta_completa") or run.get("response_text", ""),
+                run.get("reasoning_content", ""),
+                run.get("prompt_enviado") or prompt_sent,
+            ]
+        )
+
+    # 4. Média Warm (2-4)
+    if warm_avg:
+        writer.writerow(
+            [
+                "media_warm",
+                member,
+                os_detail,
+                gpu_name,
+                model_id,
+                quant,
+                ctx,
+                temp_val,
+                "Media Warm (2-4)",
+                report.get("finished_at_utc", ""),
+                "",
+                "media",
+                _v(warm_avg.get("ttft_ms")),
+                _v(warm_avg.get("decode_time_s")),
+                _v(warm_avg.get("total_time_s")),
+                "",
+                _v(warm_avg.get("tokens_generated")),
+                _v(warm_avg.get("tokens_per_second")),
+                _v(warm_avg.get("token_source")),
+                _v(warm_avg.get("cpu_max_percent")),
+                _v(warm_avg.get("ram_peak_gb")),
+                _v(ram_total_meta),
+                _v(warm_avg.get("ram_peak_percent")),
+                _v(warm_avg.get("gpu_max_percent")),
+                _v(warm_avg.get("vram_peak_gb")),
+                _v(vram_total_meta),
+                _v(warm_avg.get("gpu_shared_peak_gb")),
+                _v(warm_avg.get("gpu_max_temp_c")),
+                _v(warm_avg.get("cpu_max_temp_c")),
+                _spill(warm_avg.get("spillover")),
+                warm_avg.get("spillover_reason", ""),
+                "",
+                "",
+                "",
+            ]
+        )
+
+    return output.getvalue()
+
+
 class BenchmarkOrchestrator:
     """Mantém estado global da telemetria, sessões de benchmark e cancelamento."""
 
@@ -137,13 +528,51 @@ class BenchmarkOrchestrator:
         self.ws_manager = ConnectionManager()
         self.latest_telemetry: Optional[TelemetrySample] = None
         self.telemetry_task: Optional[asyncio.Task[Any]] = None
+        self.sampling_interval_ms: int = DEFAULT_SAMPLING_INTERVAL_MS
 
         self.is_running: bool = False
         self.current_task: Optional[asyncio.Task[Any]] = None
         self.cancel_event = asyncio.Event()
         self.active_run_samples: Optional[list[TelemetrySample]] = None
+        self.active_warm_tracker: Optional[dict[str, Any]] = None
         self.session_timeseries: list[dict[str, Any]] = []
         self.last_report: Optional[dict[str, Any]] = None
+
+    def set_sampling_interval_ms(self, interval_ms: int) -> int:
+        self.sampling_interval_ms = _normalize_sampling_ms(interval_ms)
+        return self.sampling_interval_ms
+
+    def _record_warm_tick(self, sample: TelemetrySample) -> None:
+        tracker = self.active_warm_tracker
+        if tracker is None:
+            return
+        now = time.perf_counter()
+        elapsed_s = max(now - tracker["t_start"], 0.0)
+        t_first = tracker["t_first_token"]
+        tokens_acc = int(tracker["chunks_received"])
+
+        if t_first is None:
+            fase = "prefill"
+            tps_inst = 0.0
+        else:
+            fase = "decode"
+            decode_elapsed = max(now - t_first, 0.0)
+            if decode_elapsed >= 0.05:
+                tps_inst = tokens_acc / decode_elapsed
+            else:
+                tps_inst = tokens_acc / max(elapsed_s, 0.05) if tokens_acc > 0 else 0.0
+
+        tracker["samples"].append(
+            _format_warm_sample(
+                run_nome=tracker["run_nome"],
+                sample=sample,
+                elapsed_s=elapsed_s,
+                fase=fase,
+                tokens_acumulados=tokens_acc,
+                tokens_por_s_instantaneo=tps_inst,
+                baseline_ram_gb=tracker["baseline_ram_gb"],
+            )
+        )
 
     async def start_telemetry_loop(self) -> None:
         async def _loop() -> None:
@@ -153,6 +582,8 @@ class BenchmarkOrchestrator:
                     self.latest_telemetry = sample
                     if self.active_run_samples is not None:
                         self.active_run_samples.append(sample)
+                    if self.active_warm_tracker is not None:
+                        self._record_warm_tick(sample)
                     if self.is_running:
                         self.session_timeseries.append(sample.to_dict())
                     await self.ws_manager.broadcast(
@@ -162,7 +593,7 @@ class BenchmarkOrchestrator:
                     break
                 except Exception:
                     pass
-                await asyncio.sleep(0.3)
+                await asyncio.sleep(self.sampling_interval_ms / 1000.0)
 
         self.telemetry_task = asyncio.create_task(_loop())
 
@@ -186,6 +617,7 @@ class BenchmarkOrchestrator:
                     "vram_peak_gb": None,
                     "vram_peak_percent": None,
                     "ram_peak_gb": None,
+                    "ram_peak_percent": None,
                     "gpu_max_percent": None,
                     "gpu_max_temp_c": None,
                     "cpu_max_percent": None,
@@ -203,6 +635,7 @@ class BenchmarkOrchestrator:
             "vram_peak_gb": _max_opt([s.vram_used_gb for s in samples]),
             "vram_peak_percent": _max_opt([s.vram_percent for s in samples]),
             "ram_peak_gb": round(max(s.ram_used_gb for s in samples), 3),
+            "ram_peak_percent": round(max(s.ram_percent for s in samples), 1),
             "gpu_max_percent": _max_opt([s.gpu_percent for s in samples]),
             "gpu_max_temp_c": _max_opt([s.gpu_temp_c for s in samples]),
             "cpu_max_percent": round(max(s.cpu_percent for s in samples), 1),
@@ -240,6 +673,7 @@ class BenchmarkOrchestrator:
             "vram_peak_gb": _avg([r.vram_peak_gb for r in warm_runs], 3),
             "vram_peak_percent": _avg([r.vram_peak_percent for r in warm_runs], 1),
             "ram_peak_gb": _avg([r.ram_peak_gb for r in warm_runs], 3),
+            "ram_peak_percent": _avg([r.ram_peak_percent for r in warm_runs], 1),
             "ram_delta_gb": _avg([r.ram_delta_gb for r in warm_runs], 3),
             "gpu_max_percent": _avg([r.gpu_max_percent for r in warm_runs], 1),
             "gpu_max_temp_c": _avg([r.gpu_max_temp_c for r in warm_runs], 1),
@@ -257,6 +691,10 @@ class BenchmarkOrchestrator:
             raise HTTPException(status_code=409, detail="Já existe uma execução em andamento.")
 
         self.collector.set_lhm_url(config.lhm_url)
+        self.set_sampling_interval_ms(config.sampling_interval_ms)
+        # Temperatura sempre travada em 0.0
+        config.temperature = 0.0
+
         api_url = normalize_api_url(config.api_url)
         status = await check_api_models(api_url)
         if not status.connected:
@@ -366,9 +804,11 @@ class BenchmarkOrchestrator:
             baseline_record = RunRecord(
                 phase="baseline",
                 label="Baseline (Repouso)",
+                timestamp_utc=datetime.now(timezone.utc).isoformat(),
                 vram_peak_gb=_avg_samples([s.vram_used_gb for s in baseline_samples], 3),
                 vram_peak_percent=_avg_samples([s.vram_percent for s in baseline_samples], 1),
                 ram_peak_gb=baseline_ram_gb,
+                ram_peak_percent=_avg_samples([s.ram_percent for s in baseline_samples], 1),
                 ram_delta_gb=0.0,
                 gpu_max_percent=_avg_samples([s.gpu_percent for s in baseline_samples], 1),
                 gpu_max_temp_c=_avg_samples([s.gpu_temp_c for s in baseline_samples], 1),
@@ -402,11 +842,44 @@ class BenchmarkOrchestrator:
                 )
 
                 run_samples: list[TelemetrySample] = []
-                if self.latest_telemetry is not None:
-                    run_samples.append(self.latest_telemetry)
+                initial_sample = self.latest_telemetry or await self.collector.collect()
+                run_samples.append(initial_sample)
                 self.active_run_samples = run_samples
 
+                is_warm_run = phase_key.startswith("warm_")
+                warm_run_samples: list[dict[str, Any]] = []
+                run_nome = RUN_NAME_MAP.get(phase_key, phase_label)
+                t_run_start = time.perf_counter()
+
+                if is_warm_run:
+                    # Registra amostra inicial exatamente em tempo_decorrido_s = 0.00 (fase prefill)
+                    warm_run_samples.append(
+                        _format_warm_sample(
+                            run_nome=run_nome,
+                            sample=initial_sample,
+                            elapsed_s=0.0,
+                            fase="prefill",
+                            tokens_acumulados=0,
+                            tokens_por_s_instantaneo=0.0,
+                            baseline_ram_gb=baseline_ram_gb,
+                        )
+                    )
+                    self.active_warm_tracker = {
+                        "run_nome": run_nome,
+                        "t_start": t_run_start,
+                        "t_first_token": None,
+                        "chunks_received": 0,
+                        "baseline_ram_gb": baseline_ram_gb,
+                        "samples": warm_run_samples,
+                    }
+                else:
+                    self.active_warm_tracker = None
+
                 async def _on_token(text_piece: str, chunk_count: int, elapsed: float) -> None:
+                    if self.active_warm_tracker is not None:
+                        if self.active_warm_tracker["t_first_token"] is None:
+                            self.active_warm_tracker["t_first_token"] = time.perf_counter()
+                        self.active_warm_tracker["chunks_received"] = chunk_count
                     await self.ws_manager.broadcast(
                         {
                             "type": "token_chunk",
@@ -423,7 +896,7 @@ class BenchmarkOrchestrator:
                     model_id=model_id,
                     prompt=config.prompt,
                     system_prompt=config.system_prompt,
-                    temperature=config.temperature,
+                    temperature=0.0,
                     max_tokens=config.max_tokens,
                     seed=config.seed,
                     top_p=config.top_p,
@@ -431,12 +904,40 @@ class BenchmarkOrchestrator:
                     cancel_event=self.cancel_event,
                 )
 
+                self.active_warm_tracker = None
                 self.active_run_samples = None
+
+                if is_warm_run:
+                    # Garante amostra final no instante do último token gerado
+                    final_sample = self.latest_telemetry or initial_sample
+                    final_elapsed = round(metrics.total_time_s, 2)
+                    final_phase = "decode" if metrics.chunks_received > 0 else "prefill"
+                    last_recorded = warm_run_samples[-1] if warm_run_samples else None
+                    if (
+                        last_recorded is None
+                        or last_recorded["tempo_decorrido_s"] != final_elapsed
+                        or last_recorded["tokens_acumulados"] != metrics.tokens_generated
+                    ):
+                        warm_run_samples.append(
+                            _format_warm_sample(
+                                run_nome=run_nome,
+                                sample=final_sample,
+                                elapsed_s=final_elapsed,
+                                fase=final_phase,
+                                tokens_acumulados=metrics.tokens_generated,
+                                tokens_por_s_instantaneo=metrics.tokens_per_second
+                                if final_phase == "decode"
+                                else 0.0,
+                                baseline_ram_gb=baseline_ram_gb,
+                            )
+                        )
+
                 hw_stats, spillover = self._summarize_samples(run_samples, baseline_ram_gb)
 
                 record = RunRecord(
                     phase=phase_key,
                     label=phase_label,
+                    timestamp_utc=datetime.now(timezone.utc).isoformat(),
                     ttft_ms=metrics.ttft_ms,
                     decode_time_s=metrics.decode_time_s,
                     total_time_s=metrics.total_time_s,
@@ -446,6 +947,7 @@ class BenchmarkOrchestrator:
                     vram_peak_gb=hw_stats["vram_peak_gb"],
                     vram_peak_percent=hw_stats["vram_peak_percent"],
                     ram_peak_gb=hw_stats["ram_peak_gb"],
+                    ram_peak_percent=hw_stats["ram_peak_percent"],
                     ram_delta_gb=spillover.ram_delta_gb,
                     gpu_max_percent=hw_stats["gpu_max_percent"],
                     gpu_max_temp_c=hw_stats["gpu_max_temp_c"],
@@ -454,13 +956,19 @@ class BenchmarkOrchestrator:
                     gpu_shared_peak_gb=hw_stats["gpu_shared_peak_gb"],
                     spillover=spillover.detected,
                     spillover_reason=spillover.reason,
-                    response_text=metrics.response_text,
-                    samples_count=len(run_samples),
+                    response_text=metrics.resposta_completa,
+                    resposta_completa=metrics.resposta_completa,
+                    reasoning_content=metrics.reasoning_content,
+                    prompt_enviado=config.prompt,
+                    samples_count=len(warm_run_samples) if is_warm_run else len(run_samples),
+                    warm_samples=warm_run_samples if is_warm_run else [],
                 )
                 runs.append(record)
 
+                run_ws_payload = record.to_dict()
+                run_ws_payload.pop("warm_samples", None)
                 await self.ws_manager.broadcast(
-                    {"type": "run_completed", "run": record.to_dict()}
+                    {"type": "run_completed", "run": run_ws_payload}
                 )
 
                 # Pausa configurável entre rodadas
@@ -478,12 +986,14 @@ class BenchmarkOrchestrator:
                 "timestamp_utc": started_at,
                 "finished_at_utc": datetime.now(timezone.utc).isoformat(),
                 "mode": config.mode,
+                "prompt_enviado": config.prompt,
                 "metadata": {
                     "member_name": config.member_name,
                     "model_id": model_id,
                     "quantization": config.quantization,
-                    "context_length": config.context_length,
+                    "context_length": config.context_length or DEFAULT_CONTEXT_LENGTH,
                     "notes": config.notes,
+                    "prompt_enviado": config.prompt,
                     "api_url": api_url,
                     "os_detail": latest.os_detail if latest else self.collector.os_detail,
                     "gpu_name": latest.gpu_name if latest else "Não detectada",
@@ -492,11 +1002,12 @@ class BenchmarkOrchestrator:
                     "vram_total_gb": latest.vram_total_gb if latest else None,
                 },
                 "parameters": {
-                    "temperature": config.temperature,
+                    "temperature": 0.0,
                     "max_tokens": config.max_tokens,
                     "seed": config.seed,
                     "top_p": config.top_p,
                     "pause_seconds": config.pause_seconds,
+                    "sampling_interval_ms": self.sampling_interval_ms,
                     "system_prompt": config.system_prompt,
                     "prompt": config.prompt,
                 },
@@ -506,14 +1017,20 @@ class BenchmarkOrchestrator:
             }
             self.last_report = report
 
+            ws_report = {k: v for k, v in report.items() if k != "telemetry_timeseries"}
+            ws_report["runs"] = [
+                {rk: rv for rk, rv in r.items() if rk != "warm_samples"}
+                for r in ws_report["runs"]
+            ]
             await self.ws_manager.broadcast(
                 {
                     "type": "benchmark_completed",
-                    "report": {k: v for k, v in report.items() if k != "telemetry_timeseries"},
+                    "report": ws_report,
                 }
             )
 
         except asyncio.CancelledError:
+            self.active_warm_tracker = None
             self.active_run_samples = None
             await self.ws_manager.broadcast(
                 {
@@ -522,6 +1039,7 @@ class BenchmarkOrchestrator:
                 }
             )
         except Exception as exc:
+            self.active_warm_tracker = None
             self.active_run_samples = None
             await self.ws_manager.broadcast(
                 {
@@ -530,6 +1048,7 @@ class BenchmarkOrchestrator:
                 }
             )
         finally:
+            self.active_warm_tracker = None
             self.active_run_samples = None
             self.is_running = False
             self.current_task = None
@@ -551,7 +1070,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="LLM Benchmark Studio — ARQC",
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -568,6 +1087,8 @@ async def get_defaults() -> dict[str, Any]:
         "seed": 42,
         "top_p": 1.0,
         "pause_seconds": 3.0,
+        "context_length": DEFAULT_CONTEXT_LENGTH,
+        "sampling_interval_ms": orchestrator.sampling_interval_ms,
         "os_detail": orchestrator.collector.os_detail,
     }
 
@@ -592,10 +1113,18 @@ async def autodetect_llm() -> dict[str, Any]:
 
 @app.post("/api/telemetry/config")
 async def update_telemetry_config(body: TelemetryConfigUpdate) -> dict[str, Any]:
-    orchestrator.collector.set_lhm_url(body.lhm_url)
+    if body.lhm_url is not None:
+        orchestrator.collector.set_lhm_url(body.lhm_url)
+    if body.sampling_interval_ms is not None:
+        orchestrator.set_sampling_interval_ms(body.sampling_interval_ms)
     sample = await orchestrator.collector.collect()
     orchestrator.latest_telemetry = sample
-    return {"status": "ok", "lhm_url": orchestrator.collector.lhm_url, "sample": sample.to_dict()}
+    return {
+        "status": "ok",
+        "lhm_url": orchestrator.collector.lhm_url,
+        "sampling_interval_ms": orchestrator.sampling_interval_ms,
+        "sample": sample.to_dict(),
+    }
 
 
 @app.get("/api/telemetry/latest")
@@ -621,6 +1150,14 @@ async def get_last_report() -> dict[str, Any]:
     if orchestrator.last_report is None:
         raise HTTPException(status_code=404, detail="Nenhum relatório disponível ainda.")
     return orchestrator.last_report
+
+
+@app.get("/api/benchmark/export/csv")
+async def export_last_report_csv() -> PlainTextResponse:
+    if orchestrator.last_report is None:
+        raise HTTPException(status_code=404, detail="Nenhum relatório disponível ainda.")
+    csv_text = build_report_csv(orchestrator.last_report)
+    return PlainTextResponse(content=csv_text, media_type="text/csv; charset=utf-8")
 
 
 @app.websocket("/ws")

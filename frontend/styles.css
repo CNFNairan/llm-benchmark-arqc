@@ -542,6 +542,49 @@ textarea:focus {
   box-shadow: 0 0 0 2px var(--accent-ring);
 }
 
+input[readonly] {
+  opacity: 0.7;
+  color: var(--text-secondary);
+  cursor: not-allowed;
+}
+
+input[readonly]:hover,
+input[readonly]:focus {
+  background: var(--bg-elevated);
+  box-shadow: none;
+}
+
+.sampling-group {
+  margin-bottom: 4px;
+}
+
+.select-compact {
+  width: 100%;
+  background: var(--bg-elevated);
+  border: none;
+  border-radius: var(--radius-md);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  padding: 9px 12px;
+  cursor: pointer;
+  transition: background-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.select-compact:hover {
+  background: var(--bg-elevated-hover);
+}
+
+.select-compact:focus {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--accent-ring);
+}
+
+.select-compact option {
+  background: #141923;
+  color: var(--text-primary);
+}
+
 .input-row {
   display: flex;
   gap: 8px;

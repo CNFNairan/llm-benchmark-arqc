@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from dataclasses import asdict, dataclass
 from typing import Any, Awaitable, Callable, Optional
@@ -54,6 +55,8 @@ class InferenceMetrics:
     prompt_tokens: Optional[int] = None
     chunks_received: int = 0
     response_text: str = ""
+    resposta_completa: str = ""
+    reasoning_content: str = ""
     model_used: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -246,11 +249,12 @@ async def run_streaming_completion(
         messages.append({"role": "system", "content": system_prompt.strip()})
     messages.append({"role": "user", "content": prompt})
 
+    # Temperatura sempre travada em 0.0 para reprodutibilidade e mínimo de alucinação
     payload: dict[str, Any] = {
         "model": model_id,
         "messages": messages,
         "stream": True,
-        "temperature": temperature,
+        "temperature": 0.0,
         "max_tokens": max_tokens,
         "top_p": top_p,
         "seed": seed,
@@ -261,7 +265,8 @@ async def run_streaming_completion(
     t_last_token: Optional[float] = None
 
     chunks_with_text = 0
-    accumulated_text: list[str] = []
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
     usage_info: Optional[dict[str, Any]] = None
     stats_info: Optional[dict[str, Any]] = None
     reported_model = model_id
@@ -313,22 +318,25 @@ async def run_streaming_completion(
                     choices = chunk_json.get("choices") or []
                     if choices and isinstance(choices[0], dict):
                         delta = choices[0].get("delta") or {}
-                        text_piece = delta.get("content")
-                        if not text_piece:
-                            # Suporte a modelos de raciocínio que emitem reasoning_content
-                            text_piece = delta.get("reasoning_content")
+                        reasoning_piece = delta.get("reasoning_content") or ""
+                        content_piece = delta.get("content") or ""
 
-                        if text_piece:
+                        if reasoning_piece:
+                            reasoning_parts.append(reasoning_piece)
+                        if content_piece:
+                            content_parts.append(content_piece)
+
+                        streamed_piece = f"{reasoning_piece}{content_piece}"
+                        if streamed_piece:
                             now = time.perf_counter()
                             if t_first_token is None:
                                 t_first_token = now
                             t_last_token = now
                             chunks_with_text += 1
-                            accumulated_text.append(text_piece)
 
                             if on_token is not None:
                                 elapsed = now - t_start
-                                await on_token(text_piece, chunks_with_text, elapsed)
+                                await on_token(streamed_piece, chunks_with_text, elapsed)
 
     except httpx.ConnectError as exc:
         raise RuntimeError(
@@ -381,6 +389,22 @@ async def run_streaming_completion(
         denom = decode_time_s if decode_time_s > 0.01 else total_time_s
         tokens_per_second = tokens_generated / denom if denom > 0 else 0.0
 
+    raw_reasoning = "".join(reasoning_parts)
+    raw_content = "".join(content_parts)
+
+    if raw_reasoning:
+        full_response = (
+            f"<think>{raw_reasoning}</think>\n{raw_content}"
+            if raw_content
+            else f"<think>{raw_reasoning}</think>"
+        )
+        extracted_reasoning = raw_reasoning
+    else:
+        full_response = raw_content
+        # Caso o modelo emita tags <think>...</think> dentro de content, extrai também para reasoning_content
+        think_matches = re.findall(r"<think>(.*?)</think>", raw_content, flags=re.DOTALL)
+        extracted_reasoning = "\n".join(m.strip() for m in think_matches if m.strip())
+
     return InferenceMetrics(
         ttft_ms=round(ttft_ms, 1),
         decode_time_s=round(decode_time_s, 3),
@@ -390,6 +414,8 @@ async def run_streaming_completion(
         token_source=token_source,
         prompt_tokens=prompt_tokens,
         chunks_received=chunks_with_text,
-        response_text="".join(accumulated_text),
+        response_text=full_response,
+        resposta_completa=full_response,
+        reasoning_content=extracted_reasoning,
         model_used=reported_model,
     )
