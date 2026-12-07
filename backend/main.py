@@ -4,7 +4,8 @@ Servidor principal FastAPI do LLM Benchmark Studio (ARQC).
 - Serve o frontend estático (100% offline) na raiz http://localhost:8000
 - Transmite telemetria de hardware via WebSocket (/ws) em cadência configurável (300ms / 500ms / 1s)
 - Orquestra a Bateria Padronizada (Baseline 2s + 1 Cold + 3 Warm) e Teste Rápido (1 execução)
-- Temperatura travada em 0.0 em todas as requisições e contexto padrão 8192 (editável)
+- Suporta Modo Think (ativado/desativado), Conversa Curta vs. Conversa Longa,
+  temperatura travada em 0.0, contexto padrão 8192 e max_tokens padrão 4096
 - Exporta JSON completo (com respostas completas e raciocínio) e CSV estruturado
   (Cold apenas resumo/pico + Warm completo amostra por amostra + resumos + Média Warm)
 """
@@ -33,6 +34,11 @@ from backend.lmstudio_client import (
     normalize_api_url,
     run_streaming_completion,
 )
+from backend.prompts import (
+    DEFAULT_PROMPT_CURTA,
+    DEFAULT_PROMPT_LONGA,
+    DEFAULT_SYSTEM_PROMPT,
+)
 from backend.telemetry import (
     SpilloverResult,
     TelemetryCollector,
@@ -43,21 +49,14 @@ from backend.telemetry import (
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
 
+DEFAULT_BENCHMARK_PROMPT = DEFAULT_PROMPT_CURTA
 DEFAULT_CONTEXT_LENGTH = "8192"
+DEFAULT_MAX_TOKENS = 4096
+DEFAULT_QUANTIZATION = "4 bits (Q4_K_M)"
+DEFAULT_MODO_THINK = "desativado"
+DEFAULT_TIPO_CONVERSA = "curta"
 DEFAULT_SAMPLING_INTERVAL_MS = 300
 ALLOWED_SAMPLING_INTERVALS_MS = (300, 500, 1000)
-
-DEFAULT_SYSTEM_PROMPT = (
-    "Você é um assistente técnico especialista em Arquitetura de Computadores. "
-    "Responda em Português (Brasil) de forma clara, objetiva e bem estruturada."
-)
-
-DEFAULT_BENCHMARK_PROMPT = (
-    "Explique detalhadamente como funciona a hierarquia de memória em computadores modernos "
-    "(registradores, caches L1, L2, L3, memória RAM e armazenamento secundário), "
-    "abordando os princípios de localidade temporal e espacial, políticas de escrita "
-    "(write-through vs write-back) e o impacto de cache misses no desempenho do pipeline da CPU."
-)
 
 RUN_NAME_MAP = {
     "baseline": "Baseline",
@@ -76,23 +75,39 @@ def _normalize_sampling_ms(value: Optional[int]) -> int:
     return DEFAULT_SAMPLING_INTERVAL_MS
 
 
+def _normalize_modo_think(value: Optional[str]) -> str:
+    v = (value or "").strip().lower()
+    if v in ("ativado", "ligado", "on", "true", "1"):
+        return "ativado"
+    return "desativado"
+
+
+def _normalize_tipo_conversa(value: Optional[str]) -> str:
+    v = (value or "").strip().lower()
+    if v in ("longa", "long"):
+        return "longa"
+    return "curta"
+
+
 class BenchmarkConfig(BaseModel):
     api_url: str = Field(default=DEFAULT_API_URL)
     lhm_url: str = Field(default="http://localhost:8085/data.json")
     model: Optional[str] = None
     model_id: Optional[str] = None
     mode: str = Field(default="battery")  # "battery" (1 Cold + 3 Warm) ou "quick" (1 run)
-    prompt: str = Field(default=DEFAULT_BENCHMARK_PROMPT)
+    prompt: str = Field(default=DEFAULT_PROMPT_CURTA)
     system_prompt: str = Field(default=DEFAULT_SYSTEM_PROMPT)
     temperature: float = Field(default=0.0)
-    max_tokens: int = Field(default=512, ge=16, le=8192)
+    max_tokens: int = Field(default=DEFAULT_MAX_TOKENS, ge=16, le=32768)
     seed: int = Field(default=42)
     top_p: float = Field(default=1.0, ge=0.0, le=1.0)
     pause_seconds: float = Field(default=3.0, ge=0.0, le=30.0)
     sampling_interval_ms: int = Field(default=DEFAULT_SAMPLING_INTERVAL_MS)
+    modo_think: str = Field(default=DEFAULT_MODO_THINK)  # "ativado" | "desativado"
+    tipo_conversa: str = Field(default=DEFAULT_TIPO_CONVERSA)  # "curta" | "longa"
     # Metadados do integrante / experimento
     member_name: str = Field(default="")
-    quantization: str = Field(default="Q4_K_M")
+    quantization: str = Field(default=DEFAULT_QUANTIZATION)
     context_length: str = Field(default=DEFAULT_CONTEXT_LENGTH)
     notes: str = Field(default="")
 
@@ -127,8 +142,11 @@ class RunRecord:
     spillover_reason: str = "Sem spillover detectado"
     response_text: str = ""
     resposta_completa: str = ""
+    resposta_final: str = ""
     reasoning_content: str = ""
     prompt_enviado: str = ""
+    endpoint_used: str = ""
+    think_ignored_warning: bool = False
     samples_count: int = 0
     warm_samples: list[dict[str, Any]] = field(default_factory=list)
 
@@ -216,6 +234,8 @@ def build_report_csv(report: dict[str, Any]) -> str:
         "modelo",
         "quantizacao",
         "contexto",
+        "modo_think",
+        "tipo_conversa",
         "temperatura",
         "run_nome",
         "timestamp",
@@ -259,8 +279,10 @@ def build_report_csv(report: dict[str, Any]) -> str:
     os_detail = meta.get("os_detail", "")
     gpu_name = meta.get("gpu_name", "")
     model_id = meta.get("model_id", "")
-    quant = meta.get("quantization", "")
+    quant = meta.get("quantization", DEFAULT_QUANTIZATION)
     ctx = meta.get("context_length", DEFAULT_CONTEXT_LENGTH)
+    modo_think = meta.get("modo_think") or params.get("modo_think", DEFAULT_MODO_THINK)
+    tipo_conversa = meta.get("tipo_conversa") or params.get("tipo_conversa", DEFAULT_TIPO_CONVERSA)
     temp_val = params.get("temperature", 0.0)
     ram_total_meta = meta.get("ram_total_gb")
     vram_total_meta = meta.get("vram_total_gb")
@@ -281,6 +303,8 @@ def build_report_csv(report: dict[str, Any]) -> str:
                     model_id,
                     quant,
                     ctx,
+                    modo_think,
+                    tipo_conversa,
                     temp_val,
                     "Baseline",
                     run.get("timestamp_utc") or report.get("timestamp_utc", ""),
@@ -323,6 +347,8 @@ def build_report_csv(report: dict[str, Any]) -> str:
                     model_id,
                     quant,
                     ctx,
+                    modo_think,
+                    tipo_conversa,
                     temp_val,
                     "Cold",
                     run.get("timestamp_utc", ""),
@@ -366,6 +392,8 @@ def build_report_csv(report: dict[str, Any]) -> str:
                         model_id,
                         quant,
                         ctx,
+                        modo_think,
+                        tipo_conversa,
                         temp_val,
                         sample.get("run_nome") or run_nome,
                         sample.get("timestamp", ""),
@@ -405,6 +433,8 @@ def build_report_csv(report: dict[str, Any]) -> str:
                     model_id,
                     quant,
                     ctx,
+                    modo_think,
+                    tipo_conversa,
                     temp_val,
                     run_nome,
                     run.get("timestamp_utc", ""),
@@ -446,6 +476,8 @@ def build_report_csv(report: dict[str, Any]) -> str:
                 model_id,
                 quant,
                 ctx,
+                modo_think,
+                tipo_conversa,
                 temp_val,
                 run_nome,
                 run.get("timestamp_utc", ""),
@@ -487,6 +519,8 @@ def build_report_csv(report: dict[str, Any]) -> str:
                 model_id,
                 quant,
                 ctx,
+                modo_think,
+                tipo_conversa,
                 temp_val,
                 "Media Warm (2-4)",
                 report.get("finished_at_utc", ""),
@@ -692,8 +726,10 @@ class BenchmarkOrchestrator:
 
         self.collector.set_lhm_url(config.lhm_url)
         self.set_sampling_interval_ms(config.sampling_interval_ms)
-        # Temperatura sempre travada em 0.0
+        # Temperatura sempre travada em 0.0; normaliza modo_think e tipo_conversa
         config.temperature = 0.0
+        config.modo_think = _normalize_modo_think(config.modo_think)
+        config.tipo_conversa = _normalize_tipo_conversa(config.tipo_conversa)
 
         api_url = normalize_api_url(config.api_url)
         status = await check_api_models(api_url)
@@ -714,7 +750,13 @@ class BenchmarkOrchestrator:
         self.current_task = asyncio.create_task(
             self._execute_protocol(config, api_url, selected_model)
         )
-        return {"status": "started", "model": selected_model, "mode": config.mode}
+        return {
+            "status": "started",
+            "model": selected_model,
+            "mode": config.mode,
+            "modo_think": config.modo_think,
+            "tipo_conversa": config.tipo_conversa,
+        }
 
     async def abort_benchmark(self) -> dict[str, Any]:
         if not self.is_running:
@@ -748,6 +790,7 @@ class BenchmarkOrchestrator:
     ) -> None:
         started_at = datetime.now(timezone.utc).isoformat()
         runs: list[RunRecord] = []
+        think_enabled = config.modo_think == "ativado"
 
         if config.mode == "quick":
             plan = [("quick", "Teste Rápido (1/1)")]
@@ -767,6 +810,8 @@ class BenchmarkOrchestrator:
                     "type": "benchmark_started",
                     "mode": config.mode,
                     "model": model_id,
+                    "modo_think": config.modo_think,
+                    "tipo_conversa": config.tipo_conversa,
                     "total_runs": total_steps,
                 }
             )
@@ -852,7 +897,6 @@ class BenchmarkOrchestrator:
                 t_run_start = time.perf_counter()
 
                 if is_warm_run:
-                    # Registra amostra inicial exatamente em tempo_decorrido_s = 0.00 (fase prefill)
                     warm_run_samples.append(
                         _format_warm_sample(
                             run_nome=run_nome,
@@ -900,6 +944,7 @@ class BenchmarkOrchestrator:
                     max_tokens=config.max_tokens,
                     seed=config.seed,
                     top_p=config.top_p,
+                    think_enabled=think_enabled,
                     on_token=_on_token,
                     cancel_event=self.cancel_event,
                 )
@@ -908,7 +953,6 @@ class BenchmarkOrchestrator:
                 self.active_run_samples = None
 
                 if is_warm_run:
-                    # Garante amostra final no instante do último token gerado
                     final_sample = self.latest_telemetry or initial_sample
                     final_elapsed = round(metrics.total_time_s, 2)
                     final_phase = "decode" if metrics.chunks_received > 0 else "prefill"
@@ -958,8 +1002,11 @@ class BenchmarkOrchestrator:
                     spillover_reason=spillover.reason,
                     response_text=metrics.resposta_completa,
                     resposta_completa=metrics.resposta_completa,
+                    resposta_final=metrics.resposta_final,
                     reasoning_content=metrics.reasoning_content,
                     prompt_enviado=config.prompt,
+                    endpoint_used=metrics.endpoint_used,
+                    think_ignored_warning=metrics.think_ignored_warning,
                     samples_count=len(warm_run_samples) if is_warm_run else len(run_samples),
                     warm_samples=warm_run_samples if is_warm_run else [],
                 )
@@ -980,6 +1027,7 @@ class BenchmarkOrchestrator:
 
             warm_runs = [r for r in runs if r.phase.startswith("warm_")]
             warm_avg = self._compute_warm_average(warm_runs)
+            any_think_ignored = any(r.think_ignored_warning for r in runs)
 
             latest = self.latest_telemetry
             report = {
@@ -990,8 +1038,11 @@ class BenchmarkOrchestrator:
                 "metadata": {
                     "member_name": config.member_name,
                     "model_id": model_id,
-                    "quantization": config.quantization,
+                    "quantization": config.quantization or DEFAULT_QUANTIZATION,
                     "context_length": config.context_length or DEFAULT_CONTEXT_LENGTH,
+                    "modo_think": config.modo_think,
+                    "tipo_conversa": config.tipo_conversa,
+                    "think_ignored_warning": any_think_ignored,
                     "notes": config.notes,
                     "prompt_enviado": config.prompt,
                     "api_url": api_url,
@@ -1008,6 +1059,8 @@ class BenchmarkOrchestrator:
                     "top_p": config.top_p,
                     "pause_seconds": config.pause_seconds,
                     "sampling_interval_ms": self.sampling_interval_ms,
+                    "modo_think": config.modo_think,
+                    "tipo_conversa": config.tipo_conversa,
                     "system_prompt": config.system_prompt,
                     "prompt": config.prompt,
                 },
@@ -1070,7 +1123,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="LLM Benchmark Studio — ARQC",
-    version="1.1.0",
+    version="1.2.0",
     lifespan=lifespan,
 )
 
@@ -1080,14 +1133,19 @@ async def get_defaults() -> dict[str, Any]:
     return {
         "api_url": DEFAULT_API_URL,
         "lhm_url": orchestrator.collector.lhm_url,
-        "prompt": DEFAULT_BENCHMARK_PROMPT,
+        "prompt": DEFAULT_PROMPT_CURTA,
+        "prompt_curta": DEFAULT_PROMPT_CURTA,
+        "prompt_longa": DEFAULT_PROMPT_LONGA,
         "system_prompt": DEFAULT_SYSTEM_PROMPT,
         "temperature": 0.0,
-        "max_tokens": 512,
+        "max_tokens": DEFAULT_MAX_TOKENS,
         "seed": 42,
         "top_p": 1.0,
         "pause_seconds": 3.0,
         "context_length": DEFAULT_CONTEXT_LENGTH,
+        "quantization": DEFAULT_QUANTIZATION,
+        "modo_think": DEFAULT_MODO_THINK,
+        "tipo_conversa": DEFAULT_TIPO_CONVERSA,
         "sampling_interval_ms": orchestrator.sampling_interval_ms,
         "os_detail": orchestrator.collector.os_detail,
     }

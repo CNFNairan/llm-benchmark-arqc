@@ -585,6 +585,71 @@ input[readonly]:focus {
   color: var(--text-primary);
 }
 
+.input-custom-quant {
+  margin-top: 6px;
+}
+
+.hint-inline {
+  font-size: 0.72rem;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+}
+
+.prompt-word-count {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 400;
+  color: var(--text-muted);
+  margin-left: 6px;
+}
+
+.segmented-control {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 4px;
+  background: var(--bg-inset);
+  border-radius: var(--radius-md);
+}
+
+.seg-btn {
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 0.8rem;
+  font-weight: 600;
+  padding: 8px 10px;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.seg-btn:hover:not(.active):not(:disabled) {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
+.seg-btn.active {
+  background: var(--bg-elevated-hover);
+  color: #FFFFFF;
+}
+
+.seg-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.discrete-notice {
+  margin-bottom: 10px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--warn-soft);
+  color: #FDE68A;
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+
 .input-row {
   display: flex;
   gap: 8px;

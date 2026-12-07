@@ -214,8 +214,18 @@
         <!-- Metadados do Modelo -->
         <div class="form-grid-2">
           <div class="form-group">
-            <label for="input-quant">Quantização</label>
-            <input type="text" id="input-quant" value="Q4_K_M" placeholder="Ex: Q4_K_M" />
+            <label for="select-quant">Quantização</label>
+            <select id="select-quant" class="select-compact">
+              <option value="4 bits (Q4_K_M)" selected>4 bits (Q4_K_M)</option>
+              <option value="8 bits (Q8_0)">8 bits (Q8_0)</option>
+              <option value="__custom__">Outra (digitar)</option>
+            </select>
+            <input
+              type="text"
+              id="input-quant-custom"
+              class="input-custom-quant hidden"
+              placeholder="Ex: Q5_K_M, Q6_K, MXFP4"
+            />
           </div>
           <div class="form-group">
             <label for="input-ctx">Contexto</label>
@@ -223,11 +233,43 @@
           </div>
         </div>
 
+        <!-- Controle de Modo Think -->
+        <div class="form-group">
+          <div class="label-row">
+            <label>Modo Think (Raciocínio)</label>
+            <span class="hint-inline" id="think-mode-hint">Resposta direta</span>
+          </div>
+          <div class="segmented-control" role="group" aria-label="Modo Think">
+            <button type="button" class="seg-btn active" id="btn-think-off" data-think="desativado">
+              Think: Desligado
+            </button>
+            <button type="button" class="seg-btn" id="btn-think-on" data-think="ativado">
+              Think: Ligado
+            </button>
+          </div>
+        </div>
+
+        <!-- Seletor Conversa Curta vs. Conversa Longa -->
+        <div class="form-group">
+          <div class="label-row">
+            <label>Tipo de Conversa</label>
+            <span class="hint-inline" id="conv-scale-hint">Contexto 8192 · Limite 4096</span>
+          </div>
+          <div class="segmented-control" role="group" aria-label="Tipo de conversa">
+            <button type="button" class="seg-btn active" id="btn-conv-curta" data-conv="curta">
+              Conversa Curta
+            </button>
+            <button type="button" class="seg-btn" id="btn-conv-longa" data-conv="longa">
+              Conversa Longa (2&times;)
+            </button>
+          </div>
+        </div>
+
         <!-- Prompt Padronizado -->
         <div class="form-group">
           <div class="label-row">
-            <label for="input-prompt">Prompt Oficial do Benchmark</label>
-            <button type="button" class="btn-link" id="btn-restore-defaults">Restaurar Padrão</button>
+            <label for="input-prompt">Prompt Oficial <span class="prompt-word-count" id="prompt-word-count"></span></label>
+            <button type="button" class="btn-link" id="btn-restore-defaults">Restaurar Prompt Padrão</button>
           </div>
           <textarea id="input-prompt" rows="4"></textarea>
         </div>
@@ -253,7 +295,7 @@
               </div>
               <div class="form-group">
                 <label for="input-max-tokens">tokens</label>
-                <input type="number" id="input-max-tokens" value="512" step="16" min="16" max="8192" />
+                <input type="number" id="input-max-tokens" value="4096" step="128" min="16" max="32768" />
               </div>
               <div class="form-group">
                 <label for="input-seed">seed</label>
@@ -331,6 +373,9 @@
             <div class="progress-fill" id="progress-fill" style="width: 0%;"></div>
           </div>
           <div class="progress-label" id="progress-label">Pronto para iniciar a bateria padronizada.</div>
+          <div class="discrete-notice hidden" id="think-ignored-notice" role="status">
+            Aviso: o modelo gerou raciocínio mesmo com o Modo Think desligado. O bloco de raciocínio e a resposta final foram salvos separadamente no JSON.
+          </div>
 
           <pre class="stream-output" id="stream-output">A resposta gerada pelo modelo aparecerá aqui em tempo real...</pre>
         </div>

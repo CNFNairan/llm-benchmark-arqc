@@ -10,6 +10,12 @@
   const LS_MEMBER_KEY = "llm_bench_member_name";
   const LS_MODEL_KEY = "llm_bench_selected_model";
   const LS_CTX_KEY = "llm_bench_context_length";
+  const LS_BASE_CTX_KEY = "llm_bench_base_context";
+  const LS_BASE_TOKENS_KEY = "llm_bench_base_max_tokens";
+  const LS_QUANT_PRESET_KEY = "llm_bench_quant_preset";
+  const LS_QUANT_CUSTOM_KEY = "llm_bench_quant_custom";
+  const LS_THINK_KEY = "llm_bench_think_mode";
+  const LS_CONV_KEY = "llm_bench_tipo_conversa";
   const LS_SAMPLING_KEY = "llm_bench_sampling_ms";
 
   const state = {
@@ -20,6 +26,10 @@
     apiUrl: "http://localhost:1235/v1",
     availableModels: [],
     selectedModel: null,
+    modoThink: "desativado",
+    tipoConversa: "curta",
+    baseContext: 8192,
+    baseMaxTokens: 4096,
     waitingFirstToken: false,
     latestTelemetry: null,
     runs: [],
@@ -80,8 +90,18 @@
     inputLhmUrl: document.getElementById("input-lhm-url"),
     btnApplyLhm: document.getElementById("btn-apply-lhm"),
 
-    inputQuant: document.getElementById("input-quant"),
+    selectQuant: document.getElementById("select-quant"),
+    inputQuantCustom: document.getElementById("input-quant-custom"),
     inputCtx: document.getElementById("input-ctx"),
+
+    btnThinkOff: document.getElementById("btn-think-off"),
+    btnThinkOn: document.getElementById("btn-think-on"),
+    thinkModeHint: document.getElementById("think-mode-hint"),
+
+    btnConvCurta: document.getElementById("btn-conv-curta"),
+    btnConvLonga: document.getElementById("btn-conv-longa"),
+    convScaleHint: document.getElementById("conv-scale-hint"),
+    promptWordCount: document.getElementById("prompt-word-count"),
 
     inputPrompt: document.getElementById("input-prompt"),
     inputSystemPrompt: document.getElementById("input-system-prompt"),
@@ -102,6 +122,7 @@
     streamLiveStats: document.getElementById("stream-live-stats"),
     progressFill: document.getElementById("progress-fill"),
     progressLabel: document.getElementById("progress-label"),
+    thinkIgnoredNotice: document.getElementById("think-ignored-notice"),
     streamOutput: document.getElementById("stream-output"),
 
     resultsTbody: document.getElementById("results-tbody"),
@@ -149,6 +170,10 @@
     el.btnAbort.disabled = !running;
     el.selectModel.disabled = running || !state.availableModels.length;
     el.btnRefreshModels.disabled = running;
+    el.btnThinkOff.disabled = running;
+    el.btnThinkOn.disabled = running;
+    el.btnConvCurta.disabled = running;
+    el.btnConvLonga.disabled = running;
     el.streamPhaseBadge.classList.toggle("running", running);
     if (!running) {
       state.waitingFirstToken = false;
@@ -156,7 +181,98 @@
     }
   }
 
-  // ---------- Persistência do Nome do Integrante, Contexto e Amostragem ----------
+  // ---------- Helpers de Quantização, Think e Conversa Curta/Longa ----------
+  function getSelectedQuantization() {
+    if (el.selectQuant.value === "__custom__") {
+      return el.inputQuantCustom.value.trim() || "Outra";
+    }
+    return el.selectQuant.value || "4 bits (Q4_K_M)";
+  }
+
+  function updateQuantCustomVisibility() {
+    const isCustom = el.selectQuant.value === "__custom__";
+    el.inputQuantCustom.classList.toggle("hidden", !isCustom);
+  }
+
+  function updatePromptWordCount() {
+    const text = (el.inputPrompt.value || "").trim();
+    const words = text ? text.split(/\s+/).length : 0;
+    el.promptWordCount.textContent = words ? `(${words.toLocaleString("pt-BR")} palavras)` : "";
+  }
+
+  function updateScaleHint() {
+    const ctx = el.inputCtx.value.trim() || String(state.baseContext);
+    const maxTok = el.inputMaxTokens.value.trim() || String(state.baseMaxTokens);
+    const suffix = state.tipoConversa === "longa" ? " (2×)" : "";
+    el.convScaleHint.textContent = `Contexto ${ctx} · Limite ${maxTok}${suffix}`;
+  }
+
+  function setModoThink(mode, persist = true) {
+    state.modoThink = mode === "ativado" ? "ativado" : "desativado";
+    el.btnThinkOff.classList.toggle("active", state.modoThink === "desativado");
+    el.btnThinkOn.classList.toggle("active", state.modoThink === "ativado");
+    el.thinkModeHint.textContent =
+      state.modoThink === "ativado" ? "Raciocínio ativado" : "Resposta direta";
+    if (persist) {
+      try {
+        localStorage.setItem(LS_THINK_KEY, state.modoThink);
+      } catch (_e) {
+        // ignora
+      }
+    }
+  }
+
+  function setTipoConversa(tipo, { swapPrompt = true, persist = true } = {}) {
+    const nextTipo = tipo === "longa" ? "longa" : "curta";
+    const prevTipo = state.tipoConversa;
+
+    // Antes de sair de "curta", salva os valores base atuais
+    if (prevTipo === "curta" && nextTipo === "longa") {
+      const curCtx = parseInt(el.inputCtx.value, 10);
+      const curTok = parseInt(el.inputMaxTokens.value, 10);
+      if (Number.isFinite(curCtx) && curCtx > 0) state.baseContext = curCtx;
+      if (Number.isFinite(curTok) && curTok > 0) state.baseMaxTokens = curTok;
+      try {
+        localStorage.setItem(LS_BASE_CTX_KEY, String(state.baseContext));
+        localStorage.setItem(LS_BASE_TOKENS_KEY, String(state.baseMaxTokens));
+      } catch (_e) {
+        // ignora
+      }
+    }
+
+    state.tipoConversa = nextTipo;
+    el.btnConvCurta.classList.toggle("active", nextTipo === "curta");
+    el.btnConvLonga.classList.toggle("active", nextTipo === "longa");
+
+    if (nextTipo === "longa") {
+      el.inputCtx.value = String(state.baseContext * 2);
+      el.inputMaxTokens.value = String(state.baseMaxTokens * 2);
+    } else {
+      el.inputCtx.value = String(state.baseContext);
+      el.inputMaxTokens.value = String(state.baseMaxTokens);
+    }
+
+    if (swapPrompt && state.defaults) {
+      el.inputPrompt.value =
+        nextTipo === "longa"
+          ? state.defaults.prompt_longa || state.defaults.prompt
+          : state.defaults.prompt_curta || state.defaults.prompt;
+    }
+
+    updatePromptWordCount();
+    updateScaleHint();
+
+    if (persist) {
+      try {
+        localStorage.setItem(LS_CONV_KEY, nextTipo);
+        localStorage.setItem(LS_CTX_KEY, el.inputCtx.value);
+      } catch (_e) {
+        // ignora
+      }
+    }
+  }
+
+  // ---------- Persistência do Nome do Integrante, Contexto, Quantização, Think e Amostragem ----------
   function updateMemberHighlight() {
     const val = el.inputMember.value.trim();
     const isEmpty = val.length === 0;
@@ -167,20 +283,52 @@
   function initLocalPersistence() {
     try {
       const savedMember = localStorage.getItem(LS_MEMBER_KEY);
-      if (savedMember) {
-        el.inputMember.value = savedMember;
+      if (savedMember) el.inputMember.value = savedMember;
+
+      const savedBaseCtx = parseInt(localStorage.getItem(LS_BASE_CTX_KEY) || "", 10);
+      if (Number.isFinite(savedBaseCtx) && savedBaseCtx > 0) {
+        state.baseContext = savedBaseCtx;
+      } else {
+        const legacyCtx = parseInt(localStorage.getItem(LS_CTX_KEY) || "", 10);
+        if (Number.isFinite(legacyCtx) && legacyCtx > 0) {
+          state.baseContext = legacyCtx;
+        }
       }
-      const savedCtx = localStorage.getItem(LS_CTX_KEY);
-      el.inputCtx.value = savedCtx && savedCtx.trim() ? savedCtx : "8192";
+
+      const savedBaseTok = parseInt(localStorage.getItem(LS_BASE_TOKENS_KEY) || "", 10);
+      if (Number.isFinite(savedBaseTok) && savedBaseTok >= 16) {
+        state.baseMaxTokens = savedBaseTok;
+      }
+
+      const savedQuantPreset = localStorage.getItem(LS_QUANT_PRESET_KEY);
+      if (
+        savedQuantPreset &&
+        ["4 bits (Q4_K_M)", "8 bits (Q8_0)", "__custom__"].includes(savedQuantPreset)
+      ) {
+        el.selectQuant.value = savedQuantPreset;
+      }
+      const savedQuantCustom = localStorage.getItem(LS_QUANT_CUSTOM_KEY);
+      if (savedQuantCustom) el.inputQuantCustom.value = savedQuantCustom;
+
+      const savedThink = localStorage.getItem(LS_THINK_KEY);
+      setModoThink(savedThink || "desativado", false);
+
+      const savedConv = localStorage.getItem(LS_CONV_KEY);
+      state.tipoConversa = savedConv === "longa" ? "longa" : "curta";
 
       const savedSampling = localStorage.getItem(LS_SAMPLING_KEY);
       if (savedSampling && ["300", "500", "1000"].includes(savedSampling)) {
         el.selectSamplingMs.value = savedSampling;
       }
     } catch (_e) {
-      el.inputCtx.value = "8192";
+      state.baseContext = 8192;
+      state.baseMaxTokens = 4096;
+      setModoThink("desativado", false);
     }
+
+    updateQuantCustomVisibility();
     updateMemberHighlight();
+    setTipoConversa(state.tipoConversa, { swapPrompt: false, persist: false });
 
     el.inputMember.addEventListener("input", () => {
       updateMemberHighlight();
@@ -191,13 +339,58 @@
       }
     });
 
+    el.selectQuant.addEventListener("change", () => {
+      updateQuantCustomVisibility();
+      try {
+        localStorage.setItem(LS_QUANT_PRESET_KEY, el.selectQuant.value);
+      } catch (_e) {
+        // ignora
+      }
+      if (el.selectQuant.value === "__custom__") {
+        el.inputQuantCustom.focus();
+      }
+    });
+
+    el.inputQuantCustom.addEventListener("input", () => {
+      try {
+        localStorage.setItem(LS_QUANT_CUSTOM_KEY, el.inputQuantCustom.value.trim());
+      } catch (_e) {
+        // ignora
+      }
+    });
+
     el.inputCtx.addEventListener("input", () => {
+      const parsed = parseInt(el.inputCtx.value, 10);
+      if (state.tipoConversa === "curta" && Number.isFinite(parsed) && parsed > 0) {
+        state.baseContext = parsed;
+        try {
+          localStorage.setItem(LS_BASE_CTX_KEY, String(parsed));
+        } catch (_e) {
+          // ignora
+        }
+      }
       try {
         localStorage.setItem(LS_CTX_KEY, el.inputCtx.value.trim());
       } catch (_e) {
         // ignora
       }
+      updateScaleHint();
     });
+
+    el.inputMaxTokens.addEventListener("input", () => {
+      const parsed = parseInt(el.inputMaxTokens.value, 10);
+      if (state.tipoConversa === "curta" && Number.isFinite(parsed) && parsed >= 16) {
+        state.baseMaxTokens = parsed;
+        try {
+          localStorage.setItem(LS_BASE_TOKENS_KEY, String(parsed));
+        } catch (_e) {
+          // ignora
+        }
+      }
+      updateScaleHint();
+    });
+
+    el.inputPrompt.addEventListener("input", updatePromptWordCount);
 
     el.selectSamplingMs.addEventListener("change", async () => {
       const ms = Number(el.selectSamplingMs.value) || 300;
@@ -226,17 +419,20 @@
       state.defaults = data;
       el.inputApiUrl.value = data.api_url;
       el.inputLhmUrl.value = data.lhm_url;
-      el.inputPrompt.value = data.prompt;
       el.inputSystemPrompt.value = data.system_prompt;
       el.inputTemp.value = "0";
-      el.inputMaxTokens.value = data.max_tokens;
       el.inputSeed.value = data.seed;
       el.inputTopP.value = data.top_p;
       el.inputPause.value = data.pause_seconds;
-      if (!el.inputCtx.value.trim()) {
-        el.inputCtx.value = data.context_length || "8192";
-      }
       el.valOsDetail.textContent = data.os_detail || "Local";
+
+      // Aplica prompt e escala correspondentes ao tipo de conversa ativo
+      el.inputPrompt.value =
+        state.tipoConversa === "longa"
+          ? data.prompt_longa || data.prompt
+          : data.prompt_curta || data.prompt;
+      updatePromptWordCount();
+      updateScaleHint();
       updatePortChips();
     } catch (_err) {
       showAlert("Falha ao carregar configurações padrão do servidor local.", true);
@@ -245,20 +441,35 @@
 
   function restoreDefaults() {
     if (!state.defaults) return;
-    el.inputPrompt.value = state.defaults.prompt;
+    el.inputPrompt.value =
+      state.tipoConversa === "longa"
+        ? state.defaults.prompt_longa || state.defaults.prompt
+        : state.defaults.prompt_curta || state.defaults.prompt;
     el.inputSystemPrompt.value = state.defaults.system_prompt;
     el.inputTemp.value = "0";
-    el.inputMaxTokens.value = state.defaults.max_tokens;
     el.inputSeed.value = state.defaults.seed;
     el.inputTopP.value = state.defaults.top_p;
     el.inputPause.value = state.defaults.pause_seconds;
-    el.inputCtx.value = state.defaults.context_length || "8192";
+    state.baseContext = parseInt(state.defaults.context_length || "8192", 10) || 8192;
+    state.baseMaxTokens = Number(state.defaults.max_tokens) || 4096;
+    if (state.tipoConversa === "longa") {
+      el.inputCtx.value = String(state.baseContext * 2);
+      el.inputMaxTokens.value = String(state.baseMaxTokens * 2);
+    } else {
+      el.inputCtx.value = String(state.baseContext);
+      el.inputMaxTokens.value = String(state.baseMaxTokens);
+    }
     try {
+      localStorage.setItem(LS_BASE_CTX_KEY, String(state.baseContext));
+      localStorage.setItem(LS_BASE_TOKENS_KEY, String(state.baseMaxTokens));
       localStorage.setItem(LS_CTX_KEY, el.inputCtx.value);
     } catch (_e) {
       // ignora
     }
-    showToast("Prompt e parâmetros restaurados para o padrão oficial.");
+    updatePromptWordCount();
+    updateScaleHint();
+    const modoLabel = state.tipoConversa === "longa" ? "Conversa Longa" : "Conversa Curta";
+    showToast(`Prompt padrão (${modoLabel}) e parâmetros restaurados.`);
   }
 
   // ---------- Seletor Dinâmico de Modelos (GET /api/models) ----------
@@ -603,6 +814,7 @@
         state.runs = [];
         state.warmAverage = null;
         state.lastReportSummary = null;
+        el.thinkIgnoredNotice.classList.add("hidden");
         renderResultsTable();
         updateExportButtons();
         el.streamOutput.textContent = "Aguardando modelo carregar e iniciar geração...";
@@ -644,6 +856,9 @@
       case "run_completed":
         if (msg.run) {
           state.runs.push(msg.run);
+          if (msg.run.think_ignored_warning) {
+            el.thinkIgnoredNotice.classList.remove("hidden");
+          }
           if (msg.run.phase !== "baseline") {
             el.kpiTps.textContent = fmtNum(msg.run.tokens_per_second, 2);
             el.kpiTokenSource.textContent = msg.run.token_source || "Chunks";
@@ -670,9 +885,14 @@
             updateSpilloverCard(state.warmAverage.spillover, state.warmAverage.spillover_reason);
           }
           const meta = msg.report.metadata || {};
+          if (meta.think_ignored_warning) {
+            el.thinkIgnoredNotice.classList.remove("hidden");
+          }
+          const convLabel = meta.tipo_conversa === "longa" ? "Longa" : "Curta";
+          const thinkLabel = meta.modo_think === "ativado" ? "Think ON" : "Think OFF";
           el.resultsSummaryMeta.textContent =
             `Integrante: ${meta.member_name || "Sem nome"} · Modelo: ${meta.model_id || "—"} · ` +
-            `Quant: ${meta.quantization || "—"} · GPU: ${meta.gpu_name || "—"}`;
+            `${meta.quantization || "—"} · ${convLabel} · ${thinkLabel}`;
           renderResultsTable();
           updateExportButtons();
         }
@@ -781,13 +1001,15 @@
       prompt: el.inputPrompt.value,
       system_prompt: el.inputSystemPrompt.value,
       temperature: 0.0,
-      max_tokens: Number(el.inputMaxTokens.value) || 512,
+      max_tokens: Number(el.inputMaxTokens.value) || 4096,
       seed: Number(el.inputSeed.value) || 42,
       top_p: Number(el.inputTopP.value) || 1.0,
       pause_seconds: Number(el.inputPause.value) >= 0 ? Number(el.inputPause.value) : 3.0,
       sampling_interval_ms: Number(el.selectSamplingMs.value) || 300,
+      modo_think: state.modoThink,
+      tipo_conversa: state.tipoConversa,
       member_name: el.inputMember.value.trim(),
-      quantization: el.inputQuant.value.trim(),
+      quantization: getSelectedQuantization(),
       context_length: el.inputCtx.value.trim() || "8192",
     };
   }
@@ -952,6 +1174,10 @@
   // ---------- Event Listeners ----------
   el.btnCloseAlert.addEventListener("click", hideAlert);
   el.btnRestoreDefaults.addEventListener("click", restoreDefaults);
+  el.btnThinkOff.addEventListener("click", () => setModoThink("desativado"));
+  el.btnThinkOn.addEventListener("click", () => setModoThink("ativado"));
+  el.btnConvCurta.addEventListener("click", () => setTipoConversa("curta"));
+  el.btnConvLonga.addEventListener("click", () => setTipoConversa("longa"));
 
   el.selectModel.addEventListener("change", () => {
     state.selectedModel = el.selectModel.value || null;

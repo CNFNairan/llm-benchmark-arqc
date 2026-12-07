@@ -1,7 +1,7 @@
 """
-Cliente assíncrono para API compatível com OpenAI do Bionic (porta 1235)
-e LM Studio (porta 1234), com streaming SSE e cálculo preciso de TTFT,
-tempo de geração (decode) e tokens/s.
+Cliente assíncrono para API do Bionic (porta 1235) e LM Studio (porta 1234),
+com streaming SSE, controle de Modo Think (via /api/v1/chat nativo com fallback
+automático para /v1/chat/completions) e cálculo preciso de TTFT, decode e tokens/s.
 """
 
 from __future__ import annotations
@@ -18,6 +18,10 @@ import httpx
 
 DEFAULT_API_URL = "http://localhost:1235/v1"
 FALLBACK_API_URL = "http://localhost:1234/v1"
+
+
+class _NativeChatFallbackError(Exception):
+    """Sinaliza que o servidor/modelo não suporta POST /api/v1/chat ou o campo reasoning."""
 
 
 @dataclass
@@ -56,8 +60,11 @@ class InferenceMetrics:
     chunks_received: int = 0
     response_text: str = ""
     resposta_completa: str = ""
+    resposta_final: str = ""
     reasoning_content: str = ""
     model_used: str = ""
+    endpoint_used: str = ""
+    think_ignored_warning: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -75,7 +82,7 @@ def normalize_api_url(url: str) -> str:
 
 
 def _api_origin(api_url: str) -> str:
-    """Extrai a origem base (sem /v1) para consultar endpoints estendidos como /api/v0/models."""
+    """Extrai a origem base (sem /v1) para consultar endpoints estendidos como /api/v0/models e /api/v1/chat."""
     base = normalize_api_url(api_url)
     if base.endswith("/v1"):
         return base[:-3]
@@ -221,132 +228,25 @@ async def auto_detect_api() -> ApiStatus:
         connected=False,
         api_url=DEFAULT_API_URL,
         models=[],
+        models_info=[],
         error="Nenhum servidor local encontrado nas portas 1235 (Bionic) ou 1234 (LM Studio).",
     )
 
 
-async def run_streaming_completion(
-    api_url: str,
-    model_id: str,
-    prompt: str,
-    system_prompt: str = "",
-    temperature: float = 0.0,
-    max_tokens: int = 512,
-    seed: int = 42,
-    top_p: float = 1.0,
-    on_token: Optional[Callable[[str, int, float], Awaitable[None]]] = None,
-    cancel_event: Optional[asyncio.Event] = None,
+def _finalize_metrics(
+    *,
+    t_start: float,
+    t_first_token: Optional[float],
+    t_last_token: Optional[float],
+    chunks_with_text: int,
+    reasoning_parts: list[str],
+    content_parts: list[str],
+    usage_info: Optional[dict[str, Any]],
+    stats_info: Optional[dict[str, Any]],
+    reported_model: str,
+    endpoint_used: str,
+    think_enabled: bool,
 ) -> InferenceMetrics:
-    """
-    Executa POST /v1/chat/completions com stream=true (stateless, sem histórico).
-    Calcula TTFT (ms), tempo de decode (s), tempo total (s) e tokens/s.
-    """
-    base = normalize_api_url(api_url)
-    url = f"{base}/chat/completions"
-
-    messages: list[dict[str, str]] = []
-    if system_prompt.strip():
-        messages.append({"role": "system", "content": system_prompt.strip()})
-    messages.append({"role": "user", "content": prompt})
-
-    # Temperatura sempre travada em 0.0 para reprodutibilidade e mínimo de alucinação
-    payload: dict[str, Any] = {
-        "model": model_id,
-        "messages": messages,
-        "stream": True,
-        "temperature": 0.0,
-        "max_tokens": max_tokens,
-        "top_p": top_p,
-        "seed": seed,
-    }
-
-    t_start = time.perf_counter()
-    t_first_token: Optional[float] = None
-    t_last_token: Optional[float] = None
-
-    chunks_with_text = 0
-    content_parts: list[str] = []
-    reasoning_parts: list[str] = []
-    usage_info: Optional[dict[str, Any]] = None
-    stats_info: Optional[dict[str, Any]] = None
-    reported_model = model_id
-
-    # Timeout generoso (300s) para suportar carregamento sob demanda de modelos grandes do disco para VRAM/RAM
-    timeout = httpx.Timeout(connect=15.0, read=300.0, write=30.0, pool=15.0)
-
-    try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            async with client.stream("POST", url, json=payload) as response:
-                if response.status_code != 200:
-                    body = await response.aread()
-                    detail = body.decode("utf-8", errors="ignore")[:300]
-                    raise RuntimeError(
-                        f"API retornou HTTP {response.status_code} em {url}. Detalhe: {detail}"
-                    )
-
-                async for raw_line in response.aiter_lines():
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise asyncio.CancelledError("Execução abortada pelo usuário.")
-
-                    line = raw_line.strip()
-                    if not line:
-                        continue
-                    if not line.startswith("data:"):
-                        continue
-
-                    data_str = line[5:].strip()
-                    if data_str == "[DONE]":
-                        break
-
-                    try:
-                        chunk_json = json.loads(data_str)
-                    except json.JSONDecodeError:
-                        continue
-
-                    if not isinstance(chunk_json, dict):
-                        continue
-
-                    if chunk_json.get("model"):
-                        reported_model = str(chunk_json["model"])
-
-                    # Captura usage e stats (LM Studio / llama.cpp / Bionic)
-                    if isinstance(chunk_json.get("usage"), dict):
-                        usage_info = chunk_json["usage"]
-                    if isinstance(chunk_json.get("stats"), dict):
-                        stats_info = chunk_json["stats"]
-
-                    choices = chunk_json.get("choices") or []
-                    if choices and isinstance(choices[0], dict):
-                        delta = choices[0].get("delta") or {}
-                        reasoning_piece = delta.get("reasoning_content") or ""
-                        content_piece = delta.get("content") or ""
-
-                        if reasoning_piece:
-                            reasoning_parts.append(reasoning_piece)
-                        if content_piece:
-                            content_parts.append(content_piece)
-
-                        streamed_piece = f"{reasoning_piece}{content_piece}"
-                        if streamed_piece:
-                            now = time.perf_counter()
-                            if t_first_token is None:
-                                t_first_token = now
-                            t_last_token = now
-                            chunks_with_text += 1
-
-                            if on_token is not None:
-                                elapsed = now - t_start
-                                await on_token(streamed_piece, chunks_with_text, elapsed)
-
-    except httpx.ConnectError as exc:
-        raise RuntimeError(
-            f"Falha de conexão com {url}. Verifique se o servidor do Bionic/LM Studio está rodando."
-        ) from exc
-    except httpx.ReadTimeout as exc:
-        raise RuntimeError(
-            "Timeout aguardando resposta do modelo. O modelo pode estar travado ou sobrecarregado."
-        ) from exc
-
     t_end = time.perf_counter()
     total_time_s = max(t_end - t_start, 1e-6)
 
@@ -372,13 +272,23 @@ async def run_streaming_completion(
         denom = decode_time_s if decode_time_s > 0.01 else total_time_s
         tokens_per_second = tokens_generated / denom if denom > 0 else 0.0
     elif stats_info and (
-        stats_info.get("predicted_tokens_count") is not None
+        stats_info.get("total_output_tokens") is not None
+        or stats_info.get("predicted_tokens_count") is not None
         or stats_info.get("tokens_per_second") is not None
     ):
-        if stats_info.get("predicted_tokens_count") is not None:
+        if stats_info.get("total_output_tokens") is not None:
+            tokens_generated = int(stats_info["total_output_tokens"])
+        elif stats_info.get("predicted_tokens_count") is not None:
             tokens_generated = int(stats_info["predicted_tokens_count"])
-        if stats_info.get("prompt_tokens_count") is not None:
+
+        if stats_info.get("input_tokens") is not None:
+            prompt_tokens = int(stats_info["input_tokens"])
+        elif stats_info.get("prompt_tokens_count") is not None:
             prompt_tokens = int(stats_info["prompt_tokens_count"])
+
+        if stats_info.get("time_to_first_token_seconds") is not None and t_first_token is None:
+            ttft_ms = float(stats_info["time_to_first_token_seconds"]) * 1000.0
+
         token_source = "API (stats)"
         if stats_info.get("tokens_per_second") is not None:
             tokens_per_second = float(stats_info["tokens_per_second"])
@@ -399,11 +309,18 @@ async def run_streaming_completion(
             else f"<think>{raw_reasoning}</think>"
         )
         extracted_reasoning = raw_reasoning
+        final_answer = raw_content.strip()
     else:
         full_response = raw_content
-        # Caso o modelo emita tags <think>...</think> dentro de content, extrai também para reasoning_content
+        # Caso o modelo emita tags <think>...</think> dentro de content, separa raciocínio e resposta final
         think_matches = re.findall(r"<think>(.*?)</think>", raw_content, flags=re.DOTALL)
         extracted_reasoning = "\n".join(m.strip() for m in think_matches if m.strip())
+        if extracted_reasoning:
+            final_answer = re.sub(r"<think>.*?</think>", "", raw_content, flags=re.DOTALL).strip()
+        else:
+            final_answer = raw_content.strip()
+
+    think_ignored_warning = (not think_enabled) and bool(extracted_reasoning.strip())
 
     return InferenceMetrics(
         ttft_ms=round(ttft_ms, 1),
@@ -416,6 +333,396 @@ async def run_streaming_completion(
         chunks_received=chunks_with_text,
         response_text=full_response,
         resposta_completa=full_response,
+        resposta_final=final_answer,
         reasoning_content=extracted_reasoning,
         model_used=reported_model,
+        endpoint_used=endpoint_used,
+        think_ignored_warning=think_ignored_warning,
     )
+
+
+async def _stream_native_api_v1_chat(
+    *,
+    api_url: str,
+    model_id: str,
+    prompt: str,
+    system_prompt: str,
+    max_tokens: int,
+    top_p: float,
+    think_enabled: bool,
+    on_token: Optional[Callable[[str, int, float], Awaitable[None]]],
+    cancel_event: Optional[asyncio.Event],
+) -> InferenceMetrics:
+    """
+    Tenta o endpoint nativo do LM Studio / Bionic (POST {origin}/api/v1/chat)
+    com o parâmetro explícito `"reasoning": "off" | "on"` em streaming SSE.
+    """
+    origin = _api_origin(api_url)
+    url = f"{origin}/api/v1/chat"
+
+    payload: dict[str, Any] = {
+        "model": model_id,
+        "input": prompt,
+        "temperature": 0.0,
+        "max_output_tokens": max_tokens,
+        "top_p": top_p,
+        "reasoning": "on" if think_enabled else "off",
+        "stream": True,
+    }
+    if system_prompt.strip():
+        payload["system_prompt"] = system_prompt.strip()
+
+    t_start = time.perf_counter()
+    t_first_token: Optional[float] = None
+    t_last_token: Optional[float] = None
+
+    chunks_with_text = 0
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    usage_info: Optional[dict[str, Any]] = None
+    stats_info: Optional[dict[str, Any]] = None
+    reported_model = model_id
+    current_event = ""
+
+    timeout = httpx.Timeout(connect=15.0, read=300.0, write=30.0, pool=15.0)
+
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        async with client.stream("POST", url, json=payload) as response:
+            if response.status_code in (400, 404, 405, 422, 501):
+                body = await response.aread()
+                detail = body.decode("utf-8", errors="ignore")[:240]
+                raise _NativeChatFallbackError(
+                    f"HTTP {response.status_code} em {url}: {detail}"
+                )
+            if response.status_code != 200:
+                body = await response.aread()
+                detail = body.decode("utf-8", errors="ignore")[:300]
+                raise RuntimeError(
+                    f"API retornou HTTP {response.status_code} em {url}. Detalhe: {detail}"
+                )
+
+            async for raw_line in response.aiter_lines():
+                if cancel_event is not None and cancel_event.is_set():
+                    raise asyncio.CancelledError("Execução abortada pelo usuário.")
+
+                line = raw_line.strip()
+                if not line:
+                    current_event = ""
+                    continue
+                if line.startswith("event:"):
+                    current_event = line[6:].strip()
+                    continue
+                if not line.startswith("data:"):
+                    continue
+
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+
+                try:
+                    chunk_json = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+
+                if not isinstance(chunk_json, dict):
+                    continue
+
+                ev_type = str(chunk_json.get("type") or current_event or "").lower()
+
+                if ev_type == "error" or "error" in chunk_json:
+                    err_obj = chunk_json.get("error")
+                    err_msg = (
+                        err_obj.get("message", str(err_obj))
+                        if isinstance(err_obj, dict)
+                        else str(err_obj)
+                    )
+                    if chunks_with_text == 0:
+                        raise _NativeChatFallbackError(f"Erro em /api/v1/chat: {err_msg}")
+                    raise RuntimeError(f"Erro durante streaming em {url}: {err_msg}")
+
+                if chunk_json.get("model"):
+                    reported_model = str(chunk_json["model"])
+                if isinstance(chunk_json.get("usage"), dict):
+                    usage_info = chunk_json["usage"]
+                if isinstance(chunk_json.get("stats"), dict):
+                    stats_info = chunk_json["stats"]
+
+                reasoning_piece = ""
+                content_piece = ""
+
+                if ev_type == "reasoning.delta":
+                    reasoning_piece = str(chunk_json.get("content") or "")
+                elif ev_type == "message.delta":
+                    content_piece = str(chunk_json.get("content") or "")
+                elif ev_type == "chat.end":
+                    result_obj = chunk_json.get("result") or {}
+                    if isinstance(result_obj, dict):
+                        if result_obj.get("model_instance_id"):
+                            reported_model = str(result_obj["model_instance_id"])
+                        if isinstance(result_obj.get("stats"), dict):
+                            stats_info = result_obj["stats"]
+                        # Se o servidor só enviou o output consolidado no chat.end
+                        if not content_parts and not reasoning_parts:
+                            for out_item in result_obj.get("output") or []:
+                                if not isinstance(out_item, dict):
+                                    continue
+                                out_type = str(out_item.get("type", "")).lower()
+                                out_text = str(out_item.get("content") or "")
+                                if not out_text:
+                                    continue
+                                if out_type == "reasoning":
+                                    reasoning_parts.append(out_text)
+                                elif out_type == "message":
+                                    content_parts.append(out_text)
+                else:
+                    # Compatibilidade caso um proxy retorne formato OpenAI em /api/v1/chat
+                    choices = chunk_json.get("choices") or []
+                    if choices and isinstance(choices[0], dict):
+                        delta = choices[0].get("delta") or {}
+                        reasoning_piece = str(delta.get("reasoning_content") or "")
+                        content_piece = str(delta.get("content") or "")
+
+                if reasoning_piece:
+                    reasoning_parts.append(reasoning_piece)
+                if content_piece:
+                    content_parts.append(content_piece)
+
+                streamed_piece = f"{reasoning_piece}{content_piece}"
+                if streamed_piece:
+                    now = time.perf_counter()
+                    if t_first_token is None:
+                        t_first_token = now
+                    t_last_token = now
+                    chunks_with_text += 1
+
+                    if on_token is not None:
+                        elapsed = now - t_start
+                        await on_token(streamed_piece, chunks_with_text, elapsed)
+
+    if chunks_with_text == 0 and not content_parts and not reasoning_parts:
+        raise _NativeChatFallbackError("Nenhum conteúdo recebido de /api/v1/chat.")
+
+    return _finalize_metrics(
+        t_start=t_start,
+        t_first_token=t_first_token,
+        t_last_token=t_last_token,
+        chunks_with_text=chunks_with_text,
+        reasoning_parts=reasoning_parts,
+        content_parts=content_parts,
+        usage_info=usage_info,
+        stats_info=stats_info,
+        reported_model=reported_model,
+        endpoint_used="/api/v1/chat",
+        think_enabled=think_enabled,
+    )
+
+
+async def _stream_openai_chat_completions(
+    *,
+    api_url: str,
+    model_id: str,
+    prompt: str,
+    system_prompt: str,
+    max_tokens: int,
+    seed: int,
+    top_p: float,
+    think_enabled: bool,
+    include_think_kwargs: bool,
+    on_token: Optional[Callable[[str, int, float], Awaitable[None]]],
+    cancel_event: Optional[asyncio.Event],
+) -> InferenceMetrics:
+    """Executa POST /v1/chat/completions (fallback OpenAI-compatible)."""
+    base = normalize_api_url(api_url)
+    url = f"{base}/chat/completions"
+
+    messages: list[dict[str, str]] = []
+    if system_prompt.strip():
+        messages.append({"role": "system", "content": system_prompt.strip()})
+    messages.append({"role": "user", "content": prompt})
+
+    # Temperatura sempre travada em 0.0 para reprodutibilidade e mínimo de alucinação
+    payload: dict[str, Any] = {
+        "model": model_id,
+        "messages": messages,
+        "stream": True,
+        "temperature": 0.0,
+        "max_tokens": max_tokens,
+        "top_p": top_p,
+        "seed": seed,
+    }
+    if include_think_kwargs:
+        if not think_enabled:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+            payload["reasoning_effort"] = "none"
+        else:
+            payload["chat_template_kwargs"] = {"enable_thinking": True}
+
+    t_start = time.perf_counter()
+    t_first_token: Optional[float] = None
+    t_last_token: Optional[float] = None
+
+    chunks_with_text = 0
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    usage_info: Optional[dict[str, Any]] = None
+    stats_info: Optional[dict[str, Any]] = None
+    reported_model = model_id
+
+    timeout = httpx.Timeout(connect=15.0, read=300.0, write=30.0, pool=15.0)
+
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        async with client.stream("POST", url, json=payload) as response:
+            if response.status_code in (400, 422) and include_think_kwargs:
+                body = await response.aread()
+                detail = body.decode("utf-8", errors="ignore")[:240]
+                raise _NativeChatFallbackError(
+                    f"Parâmetros extras rejeitados em {url} (HTTP {response.status_code}): {detail}"
+                )
+            if response.status_code != 200:
+                body = await response.aread()
+                detail = body.decode("utf-8", errors="ignore")[:300]
+                raise RuntimeError(
+                    f"API retornou HTTP {response.status_code} em {url}. Detalhe: {detail}"
+                )
+
+            async for raw_line in response.aiter_lines():
+                if cancel_event is not None and cancel_event.is_set():
+                    raise asyncio.CancelledError("Execução abortada pelo usuário.")
+
+                line = raw_line.strip()
+                if not line or not line.startswith("data:"):
+                    continue
+
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+
+                try:
+                    chunk_json = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+
+                if not isinstance(chunk_json, dict):
+                    continue
+
+                if chunk_json.get("model"):
+                    reported_model = str(chunk_json["model"])
+
+                if isinstance(chunk_json.get("usage"), dict):
+                    usage_info = chunk_json["usage"]
+                if isinstance(chunk_json.get("stats"), dict):
+                    stats_info = chunk_json["stats"]
+
+                choices = chunk_json.get("choices") or []
+                if choices and isinstance(choices[0], dict):
+                    delta = choices[0].get("delta") or {}
+                    reasoning_piece = str(delta.get("reasoning_content") or "")
+                    content_piece = str(delta.get("content") or "")
+
+                    if reasoning_piece:
+                        reasoning_parts.append(reasoning_piece)
+                    if content_piece:
+                        content_parts.append(content_piece)
+
+                    streamed_piece = f"{reasoning_piece}{content_piece}"
+                    if streamed_piece:
+                        now = time.perf_counter()
+                        if t_first_token is None:
+                            t_first_token = now
+                        t_last_token = now
+                        chunks_with_text += 1
+
+                        if on_token is not None:
+                            elapsed = now - t_start
+                            await on_token(streamed_piece, chunks_with_text, elapsed)
+
+    return _finalize_metrics(
+        t_start=t_start,
+        t_first_token=t_first_token,
+        t_last_token=t_last_token,
+        chunks_with_text=chunks_with_text,
+        reasoning_parts=reasoning_parts,
+        content_parts=content_parts,
+        usage_info=usage_info,
+        stats_info=stats_info,
+        reported_model=reported_model,
+        endpoint_used="/v1/chat/completions",
+        think_enabled=think_enabled,
+    )
+
+
+async def run_streaming_completion(
+    api_url: str,
+    model_id: str,
+    prompt: str,
+    system_prompt: str = "",
+    temperature: float = 0.0,
+    max_tokens: int = 4096,
+    seed: int = 42,
+    top_p: float = 1.0,
+    think_enabled: bool = False,
+    on_token: Optional[Callable[[str, int, float], Awaitable[None]]] = None,
+    cancel_event: Optional[asyncio.Event] = None,
+) -> InferenceMetrics:
+    """
+    Executa inferência em streaming stateless com temperatura travada em 0.0.
+    1. Tenta primeiro POST {host}/api/v1/chat com `"reasoning": "off" | "on"` (LM Studio / Bionic).
+    2. Em caso de 404/erro de compatibilidade, cai automaticamente para POST /v1/chat/completions
+       com `chat_template_kwargs: {"enable_thinking": false}` e `reasoning_effort: "none"`.
+    3. Se o servidor rejeitar campos extras no /v1/chat/completions, retenta com payload OpenAI puro.
+    """
+    _ = temperature  # Temperatura sempre travada em 0.0
+
+    try:
+        try:
+            return await _stream_native_api_v1_chat(
+                api_url=api_url,
+                model_id=model_id,
+                prompt=prompt,
+                system_prompt=system_prompt,
+                max_tokens=max_tokens,
+                top_p=top_p,
+                think_enabled=think_enabled,
+                on_token=on_token,
+                cancel_event=cancel_event,
+            )
+        except _NativeChatFallbackError:
+            pass
+
+        try:
+            return await _stream_openai_chat_completions(
+                api_url=api_url,
+                model_id=model_id,
+                prompt=prompt,
+                system_prompt=system_prompt,
+                max_tokens=max_tokens,
+                seed=seed,
+                top_p=top_p,
+                think_enabled=think_enabled,
+                include_think_kwargs=True,
+                on_token=on_token,
+                cancel_event=cancel_event,
+            )
+        except _NativeChatFallbackError:
+            return await _stream_openai_chat_completions(
+                api_url=api_url,
+                model_id=model_id,
+                prompt=prompt,
+                system_prompt=system_prompt,
+                max_tokens=max_tokens,
+                seed=seed,
+                top_p=top_p,
+                think_enabled=think_enabled,
+                include_think_kwargs=False,
+                on_token=on_token,
+                cancel_event=cancel_event,
+            )
+
+    except httpx.ConnectError as exc:
+        raise RuntimeError(
+            f"Falha de conexão com {normalize_api_url(api_url)}. Verifique se o servidor do Bionic/LM Studio está rodando."
+        ) from exc
+    except httpx.ReadTimeout as exc:
+        raise RuntimeError(
+            "Timeout aguardando resposta do modelo. O modelo pode estar travado ou sobrecarregado."
+        ) from exc
