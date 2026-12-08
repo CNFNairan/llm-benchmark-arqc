@@ -31,7 +31,9 @@ from backend.lmstudio_client import (
     DEFAULT_API_URL,
     auto_detect_api,
     check_api_models,
+    find_lms_binary,
     normalize_api_url,
+    reload_model_hardware,
     run_streaming_completion,
 )
 from backend.prompts import (
@@ -55,6 +57,8 @@ DEFAULT_MAX_TOKENS = 4096
 DEFAULT_QUANTIZATION = "4 bits (Q4_K_M)"
 DEFAULT_MODO_THINK = "desativado"
 DEFAULT_TIPO_CONVERSA = "curta"
+DEFAULT_GPU_MODE = "gpu"
+DEFAULT_MODO_HARDWARE = "GPU"
 DEFAULT_SAMPLING_INTERVAL_MS = 300
 ALLOWED_SAMPLING_INTERVALS_MS = (300, 500, 1000)
 
@@ -89,6 +93,82 @@ def _normalize_tipo_conversa(value: Optional[str]) -> str:
     return "curta"
 
 
+def _normalize_gpu_mode(value: Optional[str]) -> tuple[str, str]:
+    v = (value or "").strip().lower()
+    if v in ("cpu", "off", "0", "so_cpu", "só cpu"):
+        return "cpu", "CPU"
+    return "gpu", "GPU"
+
+
+def detect_gpu_activity_in_cpu_mode(
+    modo_hardware: str,
+    baseline_vram_gb: Optional[float],
+    warm_runs: list[RunRecord],
+) -> dict[str, Any]:
+    """
+    Proteção contra dados misturados no experimento I1:
+    Quando o teste está marcado como Só CPU (`modo_hardware == "CPU"`), verifica as
+    amostras das rodadas Warm para detectar uso ativo inesperado da GPU dedicada:
+      - Uso da GPU > 30% por mais de 2 amostras consecutivas (>= 3 amostras seguidas), OU
+      - Aumento significativo de VRAM dedicada (>= 0,5 GB acima do baseline).
+    """
+    if modo_hardware != "CPU":
+        return {"warning": False, "message": "", "detail": ""}
+
+    max_consecutive_over_30 = 0
+    peak_gpu_pct = 0.0
+    max_vram_delta_gb = 0.0
+
+    for run in warm_runs:
+        streak = 0
+        for sample in run.warm_samples:
+            gpu_pct = sample.get("gpu_pct")
+            if gpu_pct is not None:
+                g = float(gpu_pct)
+                if g > peak_gpu_pct:
+                    peak_gpu_pct = g
+                if g > 30.0:
+                    streak += 1
+                    if streak > max_consecutive_over_30:
+                        max_consecutive_over_30 = streak
+                else:
+                    streak = 0
+            else:
+                streak = 0
+
+            vram_used = sample.get("vram_usada_gb")
+            if baseline_vram_gb is not None and vram_used is not None:
+                delta = float(vram_used) - float(baseline_vram_gb)
+                if delta > max_vram_delta_gb:
+                    max_vram_delta_gb = delta
+
+    reasons: list[str] = []
+    if max_consecutive_over_30 > 2:
+        reasons.append(
+            f"GPU acima de 30% por {max_consecutive_over_30} amostras consecutivas (pico {peak_gpu_pct:.1f}%)"
+        )
+    if max_vram_delta_gb >= 0.5:
+        reasons.append(f"VRAM subiu +{max_vram_delta_gb:.2f} GB acima do baseline")
+
+    if reasons:
+        return {
+            "warning": True,
+            "message": (
+                "Aviso: este teste foi marcado como Só CPU, mas a telemetria detectou uso ativo "
+                "da GPU. Verifique se o GPU Offload está em 0 no LM Studio."
+            ),
+            "detail": " | ".join(reasons),
+        }
+
+    return {"warning": False, "message": "", "detail": ""}
+
+
+class ModelReloadRequest(BaseModel):
+    model: str
+    gpu_mode: str = Field(default=DEFAULT_GPU_MODE)  # "gpu" | "cpu"
+    context_length: Optional[str] = Field(default=DEFAULT_CONTEXT_LENGTH)
+
+
 class BenchmarkConfig(BaseModel):
     api_url: str = Field(default=DEFAULT_API_URL)
     lhm_url: str = Field(default="http://localhost:8085/data.json")
@@ -105,6 +185,8 @@ class BenchmarkConfig(BaseModel):
     sampling_interval_ms: int = Field(default=DEFAULT_SAMPLING_INTERVAL_MS)
     modo_think: str = Field(default=DEFAULT_MODO_THINK)  # "ativado" | "desativado"
     tipo_conversa: str = Field(default=DEFAULT_TIPO_CONVERSA)  # "curta" | "longa"
+    gpu_mode: str = Field(default=DEFAULT_GPU_MODE)  # "gpu" | "cpu"
+    modo_hardware: Optional[str] = None  # "GPU" | "CPU"
     # Metadados do integrante / experimento
     member_name: str = Field(default="")
     quantization: str = Field(default=DEFAULT_QUANTIZATION)
@@ -231,6 +313,7 @@ def build_report_csv(report: dict[str, Any]) -> str:
         "integrante",
         "so",
         "gpu",
+        "modo_hardware",
         "modelo",
         "quantizacao",
         "contexto",
@@ -278,6 +361,7 @@ def build_report_csv(report: dict[str, Any]) -> str:
     member = meta.get("member_name", "")
     os_detail = meta.get("os_detail", "")
     gpu_name = meta.get("gpu_name", "")
+    modo_hardware = meta.get("modo_hardware") or params.get("modo_hardware", DEFAULT_MODO_HARDWARE)
     model_id = meta.get("model_id", "")
     quant = meta.get("quantization", DEFAULT_QUANTIZATION)
     ctx = meta.get("context_length", DEFAULT_CONTEXT_LENGTH)
@@ -300,6 +384,7 @@ def build_report_csv(report: dict[str, Any]) -> str:
                     member,
                     os_detail,
                     gpu_name,
+                    modo_hardware,
                     model_id,
                     quant,
                     ctx,
@@ -344,6 +429,7 @@ def build_report_csv(report: dict[str, Any]) -> str:
                     member,
                     os_detail,
                     gpu_name,
+                    modo_hardware,
                     model_id,
                     quant,
                     ctx,
@@ -389,6 +475,7 @@ def build_report_csv(report: dict[str, Any]) -> str:
                         member,
                         os_detail,
                         gpu_name,
+                        modo_hardware,
                         model_id,
                         quant,
                         ctx,
@@ -430,6 +517,7 @@ def build_report_csv(report: dict[str, Any]) -> str:
                     member,
                     os_detail,
                     gpu_name,
+                    modo_hardware,
                     model_id,
                     quant,
                     ctx,
@@ -473,6 +561,7 @@ def build_report_csv(report: dict[str, Any]) -> str:
                 member,
                 os_detail,
                 gpu_name,
+                modo_hardware,
                 model_id,
                 quant,
                 ctx,
@@ -516,6 +605,7 @@ def build_report_csv(report: dict[str, Any]) -> str:
                 member,
                 os_detail,
                 gpu_name,
+                modo_hardware,
                 model_id,
                 quant,
                 ctx,
@@ -726,10 +816,15 @@ class BenchmarkOrchestrator:
 
         self.collector.set_lhm_url(config.lhm_url)
         self.set_sampling_interval_ms(config.sampling_interval_ms)
-        # Temperatura sempre travada em 0.0; normaliza modo_think e tipo_conversa
+        # Temperatura sempre travada em 0.0; normaliza modo_think, tipo_conversa e gpu_mode/modo_hardware
         config.temperature = 0.0
         config.modo_think = _normalize_modo_think(config.modo_think)
         config.tipo_conversa = _normalize_tipo_conversa(config.tipo_conversa)
+        gpu_mode_norm, modo_hardware_norm = _normalize_gpu_mode(
+            config.gpu_mode if config.gpu_mode else config.modo_hardware
+        )
+        config.gpu_mode = gpu_mode_norm
+        config.modo_hardware = modo_hardware_norm
 
         api_url = normalize_api_url(config.api_url)
         status = await check_api_models(api_url)
@@ -756,6 +851,8 @@ class BenchmarkOrchestrator:
             "mode": config.mode,
             "modo_think": config.modo_think,
             "tipo_conversa": config.tipo_conversa,
+            "gpu_mode": config.gpu_mode,
+            "modo_hardware": config.modo_hardware,
         }
 
     async def abort_benchmark(self) -> dict[str, Any]:
@@ -1028,6 +1125,12 @@ class BenchmarkOrchestrator:
             warm_runs = [r for r in runs if r.phase.startswith("warm_")]
             warm_avg = self._compute_warm_average(warm_runs)
             any_think_ignored = any(r.think_ignored_warning for r in runs)
+            modo_hardware = config.modo_hardware or DEFAULT_MODO_HARDWARE
+            cpu_gpu_check = detect_gpu_activity_in_cpu_mode(
+                modo_hardware=modo_hardware,
+                baseline_vram_gb=baseline_record.vram_peak_gb,
+                warm_runs=warm_runs,
+            )
 
             latest = self.latest_telemetry
             report = {
@@ -1042,7 +1145,12 @@ class BenchmarkOrchestrator:
                     "context_length": config.context_length or DEFAULT_CONTEXT_LENGTH,
                     "modo_think": config.modo_think,
                     "tipo_conversa": config.tipo_conversa,
+                    "gpu_mode": config.gpu_mode,
+                    "modo_hardware": modo_hardware,
                     "think_ignored_warning": any_think_ignored,
+                    "cpu_mode_gpu_warning": cpu_gpu_check["warning"],
+                    "cpu_mode_gpu_warning_message": cpu_gpu_check["message"],
+                    "cpu_mode_gpu_warning_detail": cpu_gpu_check["detail"],
                     "notes": config.notes,
                     "prompt_enviado": config.prompt,
                     "api_url": api_url,
@@ -1061,6 +1169,8 @@ class BenchmarkOrchestrator:
                     "sampling_interval_ms": self.sampling_interval_ms,
                     "modo_think": config.modo_think,
                     "tipo_conversa": config.tipo_conversa,
+                    "gpu_mode": config.gpu_mode,
+                    "modo_hardware": modo_hardware,
                     "system_prompt": config.system_prompt,
                     "prompt": config.prompt,
                 },
@@ -1146,9 +1256,48 @@ async def get_defaults() -> dict[str, Any]:
         "quantization": DEFAULT_QUANTIZATION,
         "modo_think": DEFAULT_MODO_THINK,
         "tipo_conversa": DEFAULT_TIPO_CONVERSA,
+        "gpu_mode": DEFAULT_GPU_MODE,
+        "modo_hardware": DEFAULT_MODO_HARDWARE,
+        "lms_found": bool(find_lms_binary()),
         "sampling_interval_ms": orchestrator.sampling_interval_ms,
         "os_detail": orchestrator.collector.os_detail,
     }
+
+
+@app.post("/api/model/reload-hardware")
+async def api_reload_model_hardware(body: ModelReloadRequest) -> dict[str, Any]:
+    if orchestrator.is_running:
+        raise HTTPException(
+            status_code=409,
+            detail="Não é possível recarregar o modelo enquanto uma bateria está em andamento.",
+        )
+
+    gpu_mode_norm, modo_hw_norm = _normalize_gpu_mode(body.gpu_mode)
+    await orchestrator.ws_manager.broadcast(
+        {
+            "type": "model_reload_status",
+            "status": "loading",
+            "gpu_mode": gpu_mode_norm,
+            "modo_hardware": modo_hw_norm,
+            "model": body.model,
+            "message": f"Descarregando modelo atual e recarregando '{body.model}' em modo {modo_hw_norm}...",
+        }
+    )
+
+    result = await reload_model_hardware(
+        model=body.model,
+        gpu_mode=gpu_mode_norm,
+        context_length=body.context_length,
+    )
+
+    await orchestrator.ws_manager.broadcast(
+        {
+            "type": "model_reload_status",
+            "status": "done" if result.get("ok") else "manual_required",
+            **result,
+        }
+    )
+    return result
 
 
 @app.get("/api/models")

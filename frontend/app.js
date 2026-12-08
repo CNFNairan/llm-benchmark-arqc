@@ -16,6 +16,8 @@
   const LS_QUANT_CUSTOM_KEY = "llm_bench_quant_custom";
   const LS_THINK_KEY = "llm_bench_think_mode";
   const LS_CONV_KEY = "llm_bench_tipo_conversa";
+  const LS_GPU_MODE_KEY = "llm_bench_gpu_mode";
+  const LS_AUTO_RELOAD_HW_KEY = "llm_bench_auto_reload_hw";
   const LS_SAMPLING_KEY = "llm_bench_sampling_ms";
 
   const state = {
@@ -28,6 +30,9 @@
     selectedModel: null,
     modoThink: "desativado",
     tipoConversa: "curta",
+    gpuMode: "gpu",
+    hardwareModeDirty: false,
+    isReloadingHardware: false,
     baseContext: 8192,
     baseMaxTokens: 4096,
     waitingFirstToken: false,
@@ -94,6 +99,14 @@
     inputQuantCustom: document.getElementById("input-quant-custom"),
     inputCtx: document.getElementById("input-ctx"),
 
+    btnHwGpu: document.getElementById("btn-hw-gpu"),
+    btnHwCpu: document.getElementById("btn-hw-cpu"),
+    hwModeHint: document.getElementById("hw-mode-hint"),
+    btnReloadHardware: document.getElementById("btn-reload-hardware"),
+    iconReloadHardware: document.getElementById("icon-reload-hardware"),
+    chkAutoReloadHw: document.getElementById("chk-auto-reload-hw"),
+    hwReloadStatus: document.getElementById("hw-reload-status"),
+
     btnThinkOff: document.getElementById("btn-think-off"),
     btnThinkOn: document.getElementById("btn-think-on"),
     thinkModeHint: document.getElementById("think-mode-hint"),
@@ -127,6 +140,7 @@
 
     resultsTbody: document.getElementById("results-tbody"),
     resultsSummaryMeta: document.getElementById("results-summary-meta"),
+    cpuGpuMismatchNotice: document.getElementById("cpu-gpu-mismatch-notice"),
     btnCopyTsv: document.getElementById("btn-copy-tsv"),
     btnExportCsv: document.getElementById("btn-export-csv"),
     btnExportJson: document.getElementById("btn-export-json"),
@@ -170,6 +184,9 @@
     el.btnAbort.disabled = !running;
     el.selectModel.disabled = running || !state.availableModels.length;
     el.btnRefreshModels.disabled = running;
+    el.btnHwGpu.disabled = running || state.isReloadingHardware;
+    el.btnHwCpu.disabled = running || state.isReloadingHardware;
+    el.btnReloadHardware.disabled = running || state.isReloadingHardware;
     el.btnThinkOff.disabled = running;
     el.btnThinkOn.disabled = running;
     el.btnConvCurta.disabled = running;
@@ -205,6 +222,112 @@
     const maxTok = el.inputMaxTokens.value.trim() || String(state.baseMaxTokens);
     const suffix = state.tipoConversa === "longa" ? " (2×)" : "";
     el.convScaleHint.textContent = `Contexto ${ctx} · Limite ${maxTok}${suffix}`;
+  }
+
+  function showHwReloadStatus(text, tone = "neutral") {
+    if (!text) {
+      el.hwReloadStatus.classList.add("hidden");
+      el.hwReloadStatus.textContent = "";
+      return;
+    }
+    el.hwReloadStatus.textContent = text;
+    el.hwReloadStatus.classList.remove("hidden", "status-ok", "status-warn");
+    if (tone === "ok") el.hwReloadStatus.classList.add("status-ok");
+    else if (tone === "warn") el.hwReloadStatus.classList.add("status-warn");
+  }
+
+  function setGpuMode(mode, { persist = true, markDirty = true } = {}) {
+    const next = mode === "cpu" ? "cpu" : "gpu";
+    const changed = next !== state.gpuMode;
+    state.gpuMode = next;
+    el.btnHwGpu.classList.toggle("active", next === "gpu");
+    el.btnHwCpu.classList.toggle("active", next === "cpu");
+    el.hwModeHint.textContent =
+      next === "cpu" ? "GPU Offload: 0 (Só CPU)" : "GPU Offload: Max";
+
+    if (persist) {
+      try {
+        localStorage.setItem(LS_GPU_MODE_KEY, next);
+      } catch (_e) {
+        // ignora
+      }
+    }
+
+    if (markDirty && changed) {
+      state.hardwareModeDirty = true;
+      const modeLabel = next === "cpu" ? "Só CPU (GPU Offload 0)" : "GPU Ligada (GPU Offload Max)";
+      showHwReloadStatus(
+        `Modo alterado para ${modeLabel}. Clique em "Aplicar e Recarregar Modelo" antes de iniciar.`,
+        "neutral"
+      );
+    }
+  }
+
+  async function reloadHardwareModel() {
+    const chosenModel = el.selectModel.value || state.selectedModel || "";
+    if (!chosenModel) {
+      showHwReloadStatus("Selecione um modelo antes de aplicar o modo de hardware.", "warn");
+      return { ok: false, auto_reload: false };
+    }
+
+    state.isReloadingHardware = true;
+    el.iconReloadHardware.classList.add("spinning");
+    el.btnReloadHardware.disabled = true;
+    el.btnHwGpu.disabled = true;
+    el.btnHwCpu.disabled = true;
+    el.btnStartBattery.disabled = true;
+    el.btnStartQuick.disabled = true;
+
+    const targetLabel = state.gpuMode === "cpu" ? "Só CPU (--gpu off)" : "GPU Ligada (--gpu max)";
+    showHwReloadStatus(
+      `Descarregando modelo atual e recarregando "${chosenModel}" em modo ${targetLabel}...`,
+      "neutral"
+    );
+
+    try {
+      const resp = await fetch("/api/model/reload-hardware", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: chosenModel,
+          gpu_mode: state.gpuMode,
+          context_length: el.inputCtx.value.trim() || "8192",
+        }),
+      });
+      const data = await resp.json();
+
+      if (resp.ok && data.auto_reload && data.ok) {
+        state.hardwareModeDirty = false;
+        showHwReloadStatus(data.message || "Modelo recarregado com sucesso!", "ok");
+        showToast(`Modelo recarregado em modo ${data.modo_hardware || "Hardware"}!`);
+        await fetchModels();
+        return data;
+      }
+
+      const combinedMsg = [data.message || data.detail, data.manual_instructions]
+        .filter(Boolean)
+        .join(" ");
+      showHwReloadStatus(
+        combinedMsg ||
+          "Recarga automática indisponível. Ejete o modelo no LM Studio, ajuste o GPU Offload manualmente e recarregue.",
+        "warn"
+      );
+      return data;
+    } catch (_err) {
+      showHwReloadStatus(
+        "Erro de comunicação ao tentar recarregar o modelo. Ajuste o GPU Offload manualmente no LM Studio.",
+        "warn"
+      );
+      return { ok: false, auto_reload: false };
+    } finally {
+      state.isReloadingHardware = false;
+      el.iconReloadHardware.classList.remove("spinning");
+      el.btnReloadHardware.disabled = state.isRunning;
+      el.btnHwGpu.disabled = state.isRunning;
+      el.btnHwCpu.disabled = state.isRunning;
+      el.btnStartBattery.disabled = state.isRunning;
+      el.btnStartQuick.disabled = state.isRunning;
+    }
   }
 
   function setModoThink(mode, persist = true) {
@@ -313,6 +436,12 @@
       const savedThink = localStorage.getItem(LS_THINK_KEY);
       setModoThink(savedThink || "desativado", false);
 
+      const savedGpuMode = localStorage.getItem(LS_GPU_MODE_KEY);
+      setGpuMode(savedGpuMode || "gpu", { persist: false, markDirty: false });
+
+      const savedAutoReload = localStorage.getItem(LS_AUTO_RELOAD_HW_KEY);
+      el.chkAutoReloadHw.checked = savedAutoReload === "1";
+
       const savedConv = localStorage.getItem(LS_CONV_KEY);
       state.tipoConversa = savedConv === "longa" ? "longa" : "curta";
 
@@ -391,6 +520,14 @@
     });
 
     el.inputPrompt.addEventListener("input", updatePromptWordCount);
+
+    el.chkAutoReloadHw.addEventListener("change", () => {
+      try {
+        localStorage.setItem(LS_AUTO_RELOAD_HW_KEY, el.chkAutoReloadHw.checked ? "1" : "0");
+      } catch (_e) {
+        // ignora
+      }
+    });
 
     el.selectSamplingMs.addEventListener("change", async () => {
       const ms = Number(el.selectSamplingMs.value) || 300;
@@ -815,6 +952,7 @@
         state.warmAverage = null;
         state.lastReportSummary = null;
         el.thinkIgnoredNotice.classList.add("hidden");
+        el.cpuGpuMismatchNotice.classList.add("hidden");
         renderResultsTable();
         updateExportButtons();
         el.streamOutput.textContent = "Aguardando modelo carregar e iniciar geração...";
@@ -888,11 +1026,22 @@
           if (meta.think_ignored_warning) {
             el.thinkIgnoredNotice.classList.remove("hidden");
           }
+          if (meta.cpu_mode_gpu_warning) {
+            const detailSuffix = meta.cpu_mode_gpu_warning_detail
+              ? ` (${meta.cpu_mode_gpu_warning_detail})`
+              : "";
+            el.cpuGpuMismatchNotice.textContent =
+              (meta.cpu_mode_gpu_warning_message ||
+                "Aviso: este teste foi marcado como Só CPU, mas a telemetria detectou uso ativo da GPU. Verifique se o GPU Offload está em 0 no LM Studio.") +
+              detailSuffix;
+            el.cpuGpuMismatchNotice.classList.remove("hidden");
+          }
           const convLabel = meta.tipo_conversa === "longa" ? "Longa" : "Curta";
           const thinkLabel = meta.modo_think === "ativado" ? "Think ON" : "Think OFF";
+          const hwLabel = meta.modo_hardware === "CPU" ? "Só CPU" : "GPU";
           el.resultsSummaryMeta.textContent =
             `Integrante: ${meta.member_name || "Sem nome"} · Modelo: ${meta.model_id || "—"} · ` +
-            `${meta.quantization || "—"} · ${convLabel} · ${thinkLabel}`;
+            `${meta.quantization || "—"} · ${hwLabel} · ${convLabel} · ${thinkLabel}`;
           renderResultsTable();
           updateExportButtons();
         }
@@ -1008,6 +1157,8 @@
       sampling_interval_ms: Number(el.selectSamplingMs.value) || 300,
       modo_think: state.modoThink,
       tipo_conversa: state.tipoConversa,
+      gpu_mode: state.gpuMode,
+      modo_hardware: state.gpuMode === "cpu" ? "CPU" : "GPU",
       member_name: el.inputMember.value.trim(),
       quantization: getSelectedQuantization(),
       context_length: el.inputCtx.value.trim() || "8192",
@@ -1024,6 +1175,19 @@
     if (!payload.model) {
       showAlert("Selecione um modelo instalado antes de iniciar o teste.", true);
       return;
+    }
+
+    // Se a opção de recarga automática estiver marcada e o modo GPU/CPU mudou, recarrega antes da bateria
+    if (el.chkAutoReloadHw.checked && state.hardwareModeDirty) {
+      const reloadRes = await reloadHardwareModel();
+      if (!reloadRes || !reloadRes.auto_reload) {
+        state.hardwareModeDirty = false;
+        showToast(
+          "Recarga automática indisponível — ajuste o GPU Offload manualmente e clique novamente para iniciar.",
+          4500
+        );
+        return;
+      }
     }
 
     try {
@@ -1082,6 +1246,7 @@
       meta.member_name || "Sem nome",
       meta.os_detail || "",
       meta.gpu_name || "",
+      meta.modo_hardware || "GPU",
       meta.model_id || "",
       meta.quantization || "",
       meta.context_length || "",
@@ -1174,6 +1339,9 @@
   // ---------- Event Listeners ----------
   el.btnCloseAlert.addEventListener("click", hideAlert);
   el.btnRestoreDefaults.addEventListener("click", restoreDefaults);
+  el.btnHwGpu.addEventListener("click", () => setGpuMode("gpu"));
+  el.btnHwCpu.addEventListener("click", () => setGpuMode("cpu"));
+  el.btnReloadHardware.addEventListener("click", reloadHardwareModel);
   el.btnThinkOff.addEventListener("click", () => setModoThink("desativado"));
   el.btnThinkOn.addEventListener("click", () => setModoThink("ativado"));
   el.btnConvCurta.addEventListener("click", () => setTipoConversa("curta"));

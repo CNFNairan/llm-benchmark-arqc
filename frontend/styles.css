@@ -650,6 +650,66 @@ input[readonly]:focus {
   line-height: 1.4;
 }
 
+.cpu-mismatch-notice {
+  margin-bottom: 14px;
+  padding: 11px 14px;
+  font-size: 0.82rem;
+  font-weight: 500;
+}
+
+.hw-reload-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.btn-hw-reload {
+  font-size: 0.76rem;
+  padding: 7px 11px;
+}
+
+.hw-auto-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.74rem !important;
+  font-weight: 400 !important;
+  color: var(--text-muted) !important;
+  cursor: pointer;
+  user-select: none;
+}
+
+.hw-auto-check input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.hw-reload-status {
+  margin-top: 6px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+  font-size: 0.76rem;
+  line-height: 1.45;
+}
+
+.hw-reload-status.status-ok {
+  background: var(--ok-soft);
+  color: #6EE7B7;
+}
+
+.hw-reload-status.status-warn {
+  background: var(--warn-soft);
+  color: #FDE68A;
+}
+
 .input-row {
   display: flex;
   gap: 8px;

@@ -8,9 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import platform
 import re
+import shutil
+import subprocess
 import time
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
 import httpx
@@ -649,6 +654,185 @@ async def _stream_openai_chat_completions(
         endpoint_used="/v1/chat/completions",
         think_enabled=think_enabled,
     )
+
+
+def find_lms_binary() -> Optional[str]:
+    """
+    Localiza o executável oficial do CLI do LM Studio (`lms`):
+    1. PATH do sistema
+    2. Windows: %USERPROFILE%\\.lmstudio\\bin\\lms.exe e %USERPROFILE%\\.cache\\lm-studio\\bin\\lms.exe
+    3. Linux/macOS: ~/.lmstudio/bin/lms e ~/.cache/lm-studio/bin/lms
+    """
+    in_path = shutil.which("lms")
+    if in_path:
+        return in_path
+
+    home = Path.home()
+    is_win = platform.system() == "Windows"
+    candidates = (
+        [
+            home / ".lmstudio" / "bin" / "lms.exe",
+            home / ".cache" / "lm-studio" / "bin" / "lms.exe",
+        ]
+        if is_win
+        else [
+            home / ".lmstudio" / "bin" / "lms",
+            home / ".cache" / "lm-studio" / "bin" / "lms",
+        ]
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def _run_subprocess_sync(cmd: list[str], timeout_s: float) -> subprocess.CompletedProcess[str]:
+    creationflags = 0
+    if platform.system() == "Windows":
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout_s,
+        check=False,
+        creationflags=creationflags,
+    )
+
+
+async def reload_model_hardware(
+    model: str,
+    gpu_mode: str = "gpu",
+    context_length: Optional[str | int] = None,
+) -> dict[str, Any]:
+    """
+    Descarrega o modelo atual (`lms unload --all`) e recarrega o modelo escolhido
+    com `--gpu off` (Só CPU) ou `--gpu max` (GPU Ligada) e `--context-length` via CLI `lms`.
+    Se `lms` não existir ou falhar, nunca lança exceção: retorna `auto_reload: False`
+    com instruções manuais amigáveis.
+    """
+    mode_norm = "cpu" if (gpu_mode or "").strip().lower() in ("cpu", "off", "0") else "gpu"
+    modo_hardware = "CPU" if mode_norm == "cpu" else "GPU"
+    gpu_flag = "off" if mode_norm == "cpu" else "max"
+
+    manual_instructions = (
+        "No LM Studio / Bionic: 1) Ejete o modelo atual; 2) Ajuste 'GPU Offload' para 0 (desligado); "
+        "3) Recarregue o modelo com o contexto desejado antes de iniciar a bateria."
+        if mode_norm == "cpu"
+        else "No LM Studio / Bionic: 1) Ejete o modelo atual; 2) Ajuste 'GPU Offload' para Max; "
+        "3) Recarregue o modelo com o contexto desejado antes de iniciar a bateria."
+    )
+
+    model_clean = (model or "").strip()
+    if not model_clean:
+        return {
+            "ok": False,
+            "auto_reload": False,
+            "lms_found": bool(find_lms_binary()),
+            "gpu_mode": mode_norm,
+            "modo_hardware": modo_hardware,
+            "model": "",
+            "message": "Nenhum modelo selecionado para recarregar.",
+            "manual_instructions": manual_instructions,
+        }
+
+    lms_bin = find_lms_binary()
+    if not lms_bin:
+        return {
+            "ok": False,
+            "auto_reload": False,
+            "lms_found": False,
+            "gpu_mode": mode_norm,
+            "modo_hardware": modo_hardware,
+            "model": model_clean,
+            "message": "CLI oficial 'lms' do LM Studio não foi encontrado no PATH nem em ~/.lmstudio/bin.",
+            "manual_instructions": manual_instructions,
+        }
+
+    ctx_int: Optional[int] = None
+    if context_length is not None and str(context_length).strip():
+        try:
+            parsed_ctx = int(str(context_length).strip())
+            if parsed_ctx > 0:
+                ctx_int = parsed_ctx
+        except ValueError:
+            ctx_int = None
+
+    try:
+        # 1. Descarrega modelos atualmente carregados
+        unload_proc = await asyncio.to_thread(
+            _run_subprocess_sync, [lms_bin, "unload", "--all"], 30.0
+        )
+        # Se o daemon do LM Studio estiver offline, o unload já acusará erro de conexão
+        unload_err = (unload_proc.stderr or unload_proc.stdout or "").strip()
+
+        # 2. Recarrega o modelo selecionado com offload exato (--gpu off | max) e contexto
+        load_cmd = [lms_bin, "load", model_clean, "--gpu", gpu_flag, "-y"]
+        if ctx_int is not None:
+            load_cmd.extend(["--context-length", str(ctx_int)])
+
+        load_proc = await asyncio.to_thread(_run_subprocess_sync, load_cmd, 180.0)
+        load_out = (load_proc.stdout or "").strip()
+        load_err = (load_proc.stderr or "").strip()
+
+        if load_proc.returncode == 0:
+            return {
+                "ok": True,
+                "auto_reload": True,
+                "lms_found": True,
+                "lms_path": lms_bin,
+                "gpu_mode": mode_norm,
+                "modo_hardware": modo_hardware,
+                "model": model_clean,
+                "context_length": ctx_int,
+                "message": (
+                    f"Modelo '{model_clean}' recarregado com sucesso em modo {modo_hardware} "
+                    f"(--gpu {gpu_flag}"
+                    + (f", contexto {ctx_int}" if ctx_int else "")
+                    + ")."
+                ),
+                "details": load_out[-300:] if load_out else "",
+            }
+
+        err_summary = (load_err or load_out or unload_err or f"código {load_proc.returncode}")[:240]
+        return {
+            "ok": False,
+            "auto_reload": False,
+            "lms_found": True,
+            "lms_path": lms_bin,
+            "gpu_mode": mode_norm,
+            "modo_hardware": modo_hardware,
+            "model": model_clean,
+            "context_length": ctx_int,
+            "message": f"Falha ao recarregar via CLI lms ({err_summary}).",
+            "manual_instructions": manual_instructions,
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "auto_reload": False,
+            "lms_found": True,
+            "lms_path": lms_bin,
+            "gpu_mode": mode_norm,
+            "modo_hardware": modo_hardware,
+            "model": model_clean,
+            "message": "Tempo esgotado aguardando o CLI lms recarregar o modelo.",
+            "manual_instructions": manual_instructions,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "auto_reload": False,
+            "lms_found": True,
+            "lms_path": lms_bin,
+            "gpu_mode": mode_norm,
+            "modo_hardware": modo_hardware,
+            "model": model_clean,
+            "message": f"Erro ao executar CLI lms: {exc}",
+            "manual_instructions": manual_instructions,
+        }
 
 
 async def run_streaming_completion(

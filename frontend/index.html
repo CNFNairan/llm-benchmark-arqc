@@ -233,6 +233,42 @@
           </div>
         </div>
 
+        <!-- Controle de Modo de Processamento (GPU vs. Só CPU) -->
+        <div class="form-group">
+          <div class="label-row">
+            <label>Modo de Processamento (Experimento I1)</label>
+            <span class="hint-inline" id="hw-mode-hint">GPU Offload: Max</span>
+          </div>
+          <div class="segmented-control" role="group" aria-label="Modo de Processamento">
+            <button type="button" class="seg-btn active" id="btn-hw-gpu" data-hw="gpu">
+              GPU Ligada (Padrão)
+            </button>
+            <button type="button" class="seg-btn" id="btn-hw-cpu" data-hw="cpu">
+              GPU Desligada (Só CPU)
+            </button>
+          </div>
+          <div class="hw-reload-row">
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm btn-hw-reload"
+              id="btn-reload-hardware"
+              title="Descarrega o modelo atual e recarrega com GPU Offload ajustado via CLI lms"
+            >
+              <svg id="icon-reload-hardware" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+                <polyline points="23 4 23 10 17 10" />
+                <polyline points="1 20 1 14 7 14" />
+                <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
+              </svg>
+              <span>Aplicar e Recarregar Modelo</span>
+            </button>
+            <label class="hw-auto-check" title="Ao trocar GPU/CPU, recarrega automaticamente via CLI lms antes de iniciar a bateria">
+              <input type="checkbox" id="chk-auto-reload-hw" />
+              <span>Recarregar auto. antes da bateria</span>
+            </label>
+          </div>
+          <div id="hw-reload-status" class="hw-reload-status hidden" role="status"></div>
+        </div>
+
         <!-- Controle de Modo Think -->
         <div class="form-group">
           <div class="label-row">
@@ -403,6 +439,10 @@
             Exportar JSON
           </button>
         </div>
+      </div>
+
+      <div id="cpu-gpu-mismatch-notice" class="discrete-notice cpu-mismatch-notice hidden" role="alert">
+        Aviso: este teste foi marcado como Só CPU, mas a telemetria detectou uso ativo da GPU. Verifique se o GPU Offload está em 0 no LM Studio.
       </div>
 
       <div class="table-responsive">
